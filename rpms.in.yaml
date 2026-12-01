@@ -17,6 +17,16 @@ contentOrigin:
       baseurl: https://cdn-ubi.redhat.com/content/public/ubi/dist/ubi9/9/$basearch/codeready-builder/os
       gpgcheck: 1
       gpgkey: file:///etc/pki/rpm-gpg/RPM-GPG-KEY-redhat-release
+# Hermetic Konflux builds replace /etc/yum.repos.d with a local repo built from
+# rpms.lock.yaml, so every package installed in the builder stage of the
+# *-Containerfile.konflux images must be listed here (or it fails with
+# "No package matches '<pkg>'"). Keep this list in sync with:
+#   services/flight/Containerfile.konflux  (builder stage)
+#   services/rest/Containerfile.konflux    (builder stage)
+# tar, clang and openssl-devel are not in the UBI9-minimal base image:
+#   tar            - archive tooling
+#   clang          - bindgen, required by the kryoptic ossl/rustls-ossl crates
+#   openssl-devel  - headers/libs for openssl-sys (native-tls)
 packages:
   - cargo
   - gcc
@@ -24,6 +34,14 @@ packages:
   - make
   - perl
   - pkgconf
+  - tar
+  - gzip
+  - unzip
+  - findutils
+  - ca-certificates
+  - curl-minimal
+  - openssl-devel
+  - clang
 context:
   containerfile:
     file: services/flight/Containerfile.konflux

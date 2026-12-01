@@ -2,36 +2,20 @@ ARG RUNTIME_BASE_IMAGE=registry.redhat.io/ubi9/ubi-minimal-pqc@sha256:5e9a0970f7
 
 FROM registry.access.redhat.com/ubi9/ubi-minimal:9.9-1795198179@sha256:08d4c70f1baf6537a0728656cf7942d561e74a35916509d205b6519861266352 AS builder
 
-RUN microdnf install -y gcc pkgconf tar gzip unzip findutils ca-certificates curl-minimal openssl-devel \
+# The Rust toolchain comes from the UBI RPMs, not rustup: Konflux builds are
+# hermetic (no network), so the rustup bootstrap script cannot run. cargo and
+# rust are resolved from rpms.lock.yaml. protoc is not needed either --
+# arrow-flight ships pre-generated protocol code and nothing in this tree has a
+# build.rs or .proto file that would invoke it.
+RUN microdnf install -y gcc pkgconf tar gzip unzip findutils ca-certificates curl-minimal openssl-devel clang cargo rust \
     && microdnf clean all
-
-ENV RUSTUP_HOME=/usr/local/rustup \
-    CARGO_HOME=/usr/local/cargo \
-    PATH=/usr/local/cargo/bin:$PATH
-
-RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y \
-    --profile minimal --default-toolchain none
-
-ARG PROTOC_VERSION=35.1
-RUN case "$(uname -m)" in \
-        x86_64)  PROTOC_ARCH=x86_64 ;; \
-        aarch64) PROTOC_ARCH=aarch_64 ;; \
-        ppc64le) PROTOC_ARCH=ppcle_64 ;; \
-        s390x)   PROTOC_ARCH=s390_64 ;; \
-        *) echo "unsupported arch: $(uname -m)" >&2; exit 1 ;; \
-    esac \
-    && curl -fsSL -o /tmp/protoc.zip \
-        "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/protoc-${PROTOC_VERSION}-linux-${PROTOC_ARCH}.zip" \
-    && unzip -q /tmp/protoc.zip -d /usr/local -x readme.txt \
-    && rm /tmp/protoc.zip
-
-ENV PROTOC=/usr/local/bin/protoc
 
 WORKDIR /src
 
-COPY rust-toolchain.toml ./
-RUN rustup install
 COPY Cargo.toml Cargo.lock ./
+# Hermeto injects .cargo/config.toml here, pointing cargo at the prefetched
+# vendored registry; without it the offline build has no crate sources.
+COPY .cargo ./.cargo
 COPY libs/ ./libs/
 COPY connectors/ ./connectors/
 COPY services/ ./services/
@@ -44,6 +28,11 @@ WORKDIR /
 
 RUN microdnf install -y ca-certificates \
     && microdnf clean all
+
+COPY --chown=root:root --chmod=0444 \
+    config/openssl/fips.cnf /etc/pki/tls/openssl-fips.cnf
+
+ENV OPENSSL_CONF=/etc/pki/tls/openssl-fips.cnf
 
 COPY --from=builder --chown=root:root --chmod=0555 \
     /usr/local/bin/flight-service /app/flight-service

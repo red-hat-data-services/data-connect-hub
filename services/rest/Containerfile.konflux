@@ -5,22 +5,18 @@ FROM registry.access.redhat.com/ubi9/ubi-minimal:9.9-1795198179@sha256:08d4c70f1
 # cryptography is performed by the RHEL FIPS provider rather than a statically
 # linked Rust implementation. Installing it also aligns openssl-libs with the
 # runtime image. See ODH-ADR-0003.
-# clang: required by bindgen (used by openssl-sys and other native bindings)
-RUN microdnf install -y gcc pkgconf tar gzip findutils ca-certificates curl-minimal openssl-devel clang \
+# clang: required by bindgen (used by openssl-sys and other native bindings).
+# cargo/rust: the Rust toolchain comes from the UBI RPMs, not rustup, because
+# Konflux builds are hermetic (no network) and cannot run the rustup bootstrap.
+RUN microdnf install -y gcc pkgconf tar gzip findutils ca-certificates curl-minimal openssl-devel clang cargo rust \
     && microdnf clean all
-
-ENV RUSTUP_HOME=/usr/local/rustup \
-    CARGO_HOME=/usr/local/cargo \
-    PATH=/usr/local/cargo/bin:$PATH
-
-RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y \
-    --profile minimal --default-toolchain none
 
 WORKDIR /src
 
-COPY rust-toolchain.toml ./
-RUN rustup install
 COPY Cargo.toml Cargo.lock ./
+# Hermeto injects .cargo/config.toml here, pointing cargo at the prefetched
+# vendored registry; without it the offline build has no crate sources.
+COPY .cargo ./.cargo
 COPY libs/ ./libs/
 COPY connectors/ ./connectors/
 COPY services/ ./services/
@@ -35,7 +31,7 @@ RUN microdnf install -y ca-certificates \
     && microdnf clean all
 
 COPY --chown=root:root --chmod=0444 \
-    services/rest/openssl-fips.cnf /etc/pki/tls/openssl-fips.cnf
+    config/openssl/fips.cnf /etc/pki/tls/openssl-fips.cnf
 
 ENV OPENSSL_CONF=/etc/pki/tls/openssl-fips.cnf
 
