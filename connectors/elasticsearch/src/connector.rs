@@ -97,9 +97,18 @@ fn build_client(credentials: &HashMap<String, String>, config: ConnectorConfig) 
         .timeout(config.request_timeout());
 
     if let Some(ca_pem) = credentials.get(KEY_CA_CERT) {
-        let cert = reqwest::tls::Certificate::from_pem(ca_pem.as_bytes())
+        // native-tls keeps only the first certificate from `from_pem`.
+        // Add each CA so a concatenated bundle is trusted in full.
+        let certs = reqwest::tls::Certificate::from_pem_bundle(ca_pem.as_bytes())
             .map_err(|e| ConnectorError::ConnectionError(format!("Invalid CA certificate: {e}")))?;
-        builder = builder.add_root_certificate(cert);
+        if certs.is_empty() {
+            return Err(ConnectorError::ConnectionError(
+                "Invalid CA certificate: PEM bundle contained no certificates".to_string(),
+            ));
+        }
+        for cert in certs {
+            builder = builder.add_root_certificate(cert);
+        }
     }
 
     let http = builder
