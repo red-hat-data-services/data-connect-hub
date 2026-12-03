@@ -1029,9 +1029,12 @@ dependencies = [
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "test-support",
  "thiserror 2.0.21",
+ "tokio",
  "tonic",
  "tracing",
  "tracing-opentelemetry",
@@ -1791,6 +1794,7 @@ dependencies = [
  "parquet",
  "serde_json",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -2783,6 +2787,8 @@ dependencies = [
  "k8s-openapi",
  "kube",
  "moka",
+ "ossl",
+ "rustls-ossl",
  "serde_json",
  "thiserror 2.0.21",
  "tracing",
@@ -6080,7 +6086,6 @@ dependencies = [
  "futures",
  "mime",
  "moka",
- "opendal",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
