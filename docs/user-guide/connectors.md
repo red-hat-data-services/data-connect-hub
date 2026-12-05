@@ -16,6 +16,8 @@ A connector is a data-source integration that enables Data Connect Hub to connec
 
 > **Note**: Binary downloads from the `s3` and `uri` connectors are subject to a configurable per-download size limit — see [Binary download size limit](#3-binary-download-size-limit).
 
+> **Note**: Queries through the `postgres` connector are bounded by configurable statement timeouts and run with the connection's database privileges — see [Query timeouts](#4-query-timeouts) and [Credential least privilege](#5-credential-least-privilege).
+
 # 2. Connection Type
 
 A connection type defines the credentials and configuration required to connect to a specific data source.
@@ -33,7 +35,7 @@ A connection type defines the credentials and configuration required to connect 
 | [OCI](https://github.com/opendatahub-io/data-connect-hub/blob/main/config/connection-types/oci.yaml) | Built-in | `oci` | • `ACCESS_TYPE`<br>• `.dockerconfigjson`<br>• `OCI_HOST` | No DCH connector is currently available for the `oci` provider. |
 | [PGVector](https://github.com/opendatahub-io/data-connect-hub/blob/main/config/connection-types/pgvector.yaml) | Built-in | `postgres` | • `URI`<br>• `CA_CERT`<br>• `CLIENT_CERT`<br>• `CLIENT_KEY` | The URI must use `sslmode=verify-full` and must not contain a password. `CLIENT_CERT` and `CLIENT_KEY` are required together and authenticate the client when PostgreSQL uses `cert` authentication. pgvector column types map to Arrow as follows:<br>• `vector`, `halfvec` → `list<float32>` (`halfvec` is widened losslessly)<br>• `sparsevec` → `string` in pgvector text form, e.g. `{1:1.5,3:2.5}/5`; float formatting may differ from PostgreSQL's own `sparsevec::text` output (e.g. `0.0000001` vs `1e-07`) |
 | [Postgres](https://github.com/opendatahub-io/data-connect-hub/blob/main/config/connection-types/postgres.yaml) | Built-in | `postgres` | • `URI`<br>• `CA_CERT`<br>• `CLIENT_CERT`<br>• `CLIENT_KEY` | The URI must use `sslmode=verify-full` and must not contain a password. `CLIENT_CERT` and `CLIENT_KEY` are required together and authenticate the client when PostgreSQL uses `cert` authentication. |
-| [S3](https://github.com/opendatahub-io/data-connect-hub/blob/main/config/connection-types/s3.yaml) | Built-in | `s3` | • `AWS_ACCESS_KEY_ID`<br>• `AWS_SECRET_ACCESS_KEY`<br>• `AWS_S3_BUCKET`<br>• `AWS_S3_ENDPOINT`<br>• `AWS_DEFAULT_REGION`<br>• `AWS_S3_CA_CERT` | — |
+| [S3](https://github.com/opendatahub-io/data-connect-hub/blob/main/config/connection-types/s3.yaml) | Built-in | `s3` | • `AWS_ACCESS_KEY_ID`<br>• `AWS_SECRET_ACCESS_KEY`<br>• `AWS_SESSION_TOKEN`<br>• `AWS_S3_BUCKET`<br>• `AWS_S3_ENDPOINT`<br>• `AWS_DEFAULT_REGION`<br>• `AWS_S3_CA_CERT` | — |
 | [URI](https://github.com/opendatahub-io/data-connect-hub/blob/main/config/connection-types/uri.yaml) | Built-in | `uri` | • `URI`<br>• `TOKEN`<br>• `USERNAME`<br>• `PASSWORD`<br>• `CA_CERT` | — |
 | [s3](https://github.com/opendatahub-io/odh-dashboard/blob/main/manifests/base/connection-types/s3.yaml) | Covered by built-in | `s3` | • `AWS_ACCESS_KEY_ID`<br>• `AWS_SECRET_ACCESS_KEY`<br>• `AWS_S3_ENDPOINT`<br>• `AWS_DEFAULT_REGION`<br>• `AWS_S3_BUCKET` | Handled by the built-in S3 connection type; the `s3` ConfigMap is not imported. |
 | [oci-v1](https://github.com/opendatahub-io/odh-dashboard/blob/main/manifests/base/connection-types/oci-v1.yaml) | Covered by built-in | `oci` | • `ACCESS_TYPE`<br>• `.dockerconfigjson`<br>• `OCI_HOST` | Handled by the built-in OCI connection type; the `oci-v1` ConfigMap is not imported. |
@@ -76,3 +78,54 @@ Omitting `maxBinaryResponseBytes` (or having no connectors entry) leaves the con
 
 - If the size is known before the transfer starts (S3 object stat, URI `HEAD`), the download is rejected with HTTP `413 Content Too Large` and no bytes are transferred.
 - If the size cannot be determined in advance (for example, a URI response without a `Content-Length` header), the transfer is cut off once the limit is reached and the client receives a truncated stream.
+
+# 4. Query timeouts
+
+The `postgres` connector sets a server-side limit on every pooled connection so that a single runaway query cannot exhaust the database:
+
+| | |
+|---|---|
+| `requestTimeout` | Applied as PostgreSQL's `statement_timeout`. Any single SQL statement that runs longer is cancelled; the client receives a `query exceeded the statement timeout` error. |
+
+`requestTimeout` defaults to 30 seconds. PostgreSQL `readTimeout` consumer-progress enforcement is not currently implemented; `readTimeout` continues to apply to the HTTP-based connectors (`elasticsearch`, `milvus`, `s3`, `uri`) as the time allowed between reads.
+
+## Configure the limits
+
+Connector configuration is service-level: only a platform admin can change it. Set it on the DataConnectService CR, per connector:
+
+```yaml
+spec:
+  flightService:
+    connectors:
+      - name: postgres
+        enabled: true
+        requestTimeout: 5m
+```
+
+Omitting `requestTimeout` leaves the connector on the 30-second default.
+
+> **Caution**: this limit is a session default applied by the connector. The connector sends its own `statement_timeout` on every connection, which takes precedence over any role-level default set with `ALTER ROLE ... SET`. A database role can lower, raise, or disable its own `statement_timeout` within a session, so treat it as a guardrail against accidental resource exhaustion rather than a hard security boundary. A hard maximum requires an independent enforcement mechanism outside the client session.
+
+# 5. Credential least privilege
+
+Data Connect Hub executes queries verbatim under the database role stored in the connection's credentials; it does not parse, rewrite, or restrict them beyond the timeouts above. For PostgreSQL connections this means:
+
+- **Reads are bounded by the database role.** Anyone who can query a connection through Data Connect Hub can read exactly what that connection's role can read. Grant the role `SELECT` only on the schemas and tables the connection is meant to expose.
+- **Writes to non-temporary tables are rejected.** Queries run inside a read-only transaction, so `INSERT`, `UPDATE`, `DELETE`, and DDL affecting non-temporary tables fail regardless of the role's privileges. PostgreSQL may permit modifications to existing temporary tables in a read-only transaction. Non-transactional side effects (for example `pg_sleep` or functions that reach other systems) are not blocked by read-only mode.
+- **Avoid privileged roles.** A connection whose credentials have `SUPERUSER` — or otherwise access to system catalogs such as `pg_authid` — exposes that data to everyone who can query the connection. Provision a dedicated role per connection, without `SUPERUSER`, `CREATEROLE`, or ownership of the tables it reads.
+
+Recommended role setup:
+
+```sql
+CREATE ROLE dch_reader LOGIN;
+GRANT USAGE ON SCHEMA my_schema TO dch_reader;
+GRANT SELECT ON ALL TABLES IN SCHEMA my_schema TO dch_reader;
+ALTER DEFAULT PRIVILEGES FOR ROLE app_owner IN SCHEMA my_schema
+GRANT SELECT ON TABLES TO dch_reader;
+-- Repeat with FOR ROLE for each role that creates tables in this schema.
+-- Applies only to sessions that do not set their own statement_timeout
+-- (for example psql); DCH sessions always send the connector's requestTimeout.
+ALTER ROLE dch_reader SET statement_timeout = '5min';
+```
+
+The role-level `statement_timeout` above does not govern DCH sessions — the connector sends its own `statement_timeout` on every connection, which takes precedence. To allow longer queries through Data Connect Hub, set `requestTimeout: 5m` on the `postgres` connector entry as shown in [Configure the limits](#configure-the-limits).
