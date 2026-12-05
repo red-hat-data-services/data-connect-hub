@@ -6,7 +6,7 @@ use crate::query::UriRequest;
 use arrow::array::BinaryArray;
 use arrow::datatypes::{DataType as ArrowDataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
-use commons::api::connections::DataConnectionResource;
+use commons::api::connections::{DataConnectionResource, DataFormat};
 use commons::api::connector::CredentialsResolver;
 use commons::api::connector::{BinaryQuery, DataReader, FlightConnector, Query, QueryOptions, QueryOutput};
 use commons::api::errors::ConnectorError;
@@ -94,12 +94,14 @@ fn build_client(credentials: &HashMap<String, String>, config: ConnectorConfig) 
     let mut builder = reqwest::Client::builder()
         .connect_timeout(config.connection_timeout())
         .read_timeout(config.read_timeout())
-        .timeout(config.request_timeout());
+        .timeout(config.request_timeout())
+        // Stated rather than inherited: every TLS backend reqwest can be built
+        // against currently defaults to a 1.2 floor, but the connector's own
+        // policy should be readable here instead of inferred from the backend.
+        .min_tls_version(reqwest::tls::Version::TLS_1_2);
 
     if let Some(ca_pem) = credentials.get(KEY_CA_CERT) {
-        let cert = reqwest::tls::Certificate::from_pem(ca_pem.as_bytes())
-            .map_err(|e| ConnectorError::ConnectionError(format!("Invalid CA certificate: {e}")))?;
-        builder = builder.add_root_certificate(cert);
+        builder = commons::utils::tls::add_root_certificates(builder, ca_pem)?;
     }
 
     let http = builder
@@ -132,6 +134,10 @@ impl FlightConnector for UriConnector {
         "URI connector".to_string()
     }
 
+    fn supported_formats(&self) -> Vec<DataFormat> {
+        vec![DataFormat::Tabular, DataFormat::Binary]
+    }
+
     #[tracing::instrument(
         skip_all,
         fields(
@@ -157,6 +163,7 @@ impl FlightConnector for UriConnector {
 
         Ok(Arc::new(UriReader {
             client,
+            binary_limit: self.config.binary_response_limit(),
             cached_response: tokio::sync::Mutex::new(None),
         }))
     }
@@ -164,6 +171,7 @@ impl FlightConnector for UriConnector {
 
 struct UriReader {
     client: UriClient,
+    binary_limit: Option<u64>,
     cached_response: tokio::sync::Mutex<Option<CachedResponse>>,
 }
 
@@ -240,15 +248,18 @@ async fn fetch_response(client: &UriClient, request: &UriRequest) -> Result<Cach
     Ok(CachedResponse { format, bytes })
 }
 
-async fn bytes_to_opendal_reader(data: bytes::Bytes) -> Result<opendal::Reader, ConnectorError> {
-    let op = opendal::Operator::new(opendal::services::Memory::default())
-        .map_err(|e| ConnectorError::IOError(format!("Failed to create memory operator: {e}")))?;
-    op.write("data", data)
-        .await
-        .map_err(|e| ConnectorError::IOError(format!("Failed to buffer response: {e}")))?;
-    op.reader("data")
-        .await
-        .map_err(|e| ConnectorError::IOError(format!("Failed to create reader: {e}")))
+/// The response's advertised `Content-Length`, unlike
+/// `reqwest::Response::content_length`, which reports `0` for bodiless `HEAD`
+/// responses regardless of the header.
+fn advertised_content_length(response: &reqwest::Response) -> Option<u64> {
+    response
+        .headers()
+        .get(reqwest::header::CONTENT_LENGTH)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
 }
 
 #[async_trait::async_trait]
@@ -262,20 +273,13 @@ impl DataReader for UriReader {
         let request = UriRequest::parse(query)?;
         let cached = fetch_response(&self.client, &request).await?;
 
+        // The response is already buffered in full, so the readers are fed
+        // from memory rather than through an object-storage reader.
         let schema = match cached.format {
             FileFormat::Json => format_readers::read_json_schema(&cached.bytes, request.data_path.as_deref())?,
-            FileFormat::Csv => {
-                let reader = bytes_to_opendal_reader(cached.bytes.clone()).await?;
-                format_readers::read_csv_schema(reader).await?
-            },
-            FileFormat::JsonLines => {
-                let reader = bytes_to_opendal_reader(cached.bytes.clone()).await?;
-                format_readers::read_jsonl_schema(reader).await?
-            },
-            FileFormat::Parquet => {
-                let reader = bytes_to_opendal_reader(cached.bytes.clone()).await?;
-                format_readers::read_parquet_schema(reader).await?
-            },
+            FileFormat::Csv => format_readers::read_csv_schema_bytes(&cached.bytes)?,
+            FileFormat::JsonLines => format_readers::read_jsonl_schema_bytes(&cached.bytes)?,
+            FileFormat::Parquet => format_readers::read_parquet_schema_bytes(cached.bytes.clone()).await?,
         };
 
         *self.cached_response.lock().await = Some(cached);
@@ -299,18 +303,9 @@ impl DataReader for UriReader {
             FileFormat::Json => {
                 format_readers::read_json_batches(resp.bytes.to_vec(), schema, batch_size, request.data_path.as_deref())
             },
-            FileFormat::Csv => {
-                let reader = bytes_to_opendal_reader(resp.bytes).await?;
-                format_readers::read_csv_batches(reader, &schema, batch_size).await
-            },
-            FileFormat::JsonLines => {
-                let reader = bytes_to_opendal_reader(resp.bytes).await?;
-                format_readers::read_jsonl_batches(reader, &schema, batch_size).await
-            },
-            FileFormat::Parquet => {
-                let reader = bytes_to_opendal_reader(resp.bytes).await?;
-                format_readers::read_parquet_batches(reader, batch_size).await
-            },
+            FileFormat::Csv => format_readers::read_csv_batches_bytes(resp.bytes, &schema, batch_size).await,
+            FileFormat::JsonLines => format_readers::read_jsonl_batches_bytes(resp.bytes, &schema, batch_size).await,
+            FileFormat::Parquet => format_readers::read_parquet_batches_bytes(resp.bytes, batch_size).await,
         }
     }
 
@@ -330,6 +325,15 @@ impl DataReader for UriReader {
         if !status.is_success() {
             return Err(ConnectorError::IOError(format!(
                 "Cannot read '{}': HTTP {status}",
+                query.path
+            )));
+        }
+        if let Some(limit) = self.binary_limit
+            && let Some(length) = advertised_content_length(&response)
+            && length > limit
+        {
+            return Err(ConnectorError::ResponseTooLarge(format!(
+                "'{}' is {length} bytes, exceeding the binary download limit of {limit} bytes",
                 query.path
             )));
         }
@@ -357,15 +361,36 @@ impl DataReader for UriReader {
             )));
         }
 
+        if let Some(limit) = self.binary_limit
+            && let Some(length) = advertised_content_length(&response)
+            && length > limit
+        {
+            return Err(ConnectorError::ResponseTooLarge(format!(
+                "'{}' is {length} bytes, exceeding the binary download limit of {limit} bytes",
+                query.path
+            )));
+        }
+
         let schema = Arc::new(Schema::new(vec![Field::new("data", ArrowDataType::Binary, false)]));
 
         let mut byte_stream = response.bytes_stream();
+        let limit = self.binary_limit;
+        let mut received: u64 = 0;
 
         let stream = async_stream::try_stream! {
             use futures::StreamExt;
             while let Some(result) = byte_stream.next().await {
                 let chunk = result
                     .map_err(|e| ConnectorError::IOError(format!("Stream read error: {e}")))?;
+                if let Some(limit) = limit {
+                    received += chunk.len() as u64;
+                    if received > limit {
+                        Err(ConnectorError::ResponseTooLarge(format!(
+                            "'{}' exceeds the binary download limit of {limit} bytes",
+                            query.path
+                        )))?;
+                    }
+                }
                 let data: &[u8] = &chunk;
                 let array = BinaryArray::from_vec(vec![data]);
                 let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(array)])
@@ -399,6 +424,7 @@ impl DataReader for UriReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow::array::Array;
     use reqwest::header::HeaderValue;
 
     #[test]
@@ -410,6 +436,43 @@ mod tests {
             ConnectorConfig::default(),
         );
         assert_eq!(connector.provider(), "uri");
+    }
+
+    /// `CA_CERT` may be a PEM bundle (intermediate plus root, or service CA plus
+    /// ingress CA). The client must trust every certificate in it, not only the
+    /// first one.
+    #[tokio::test]
+    async fn test_build_client_trusts_every_ca_in_bundle() {
+        let server = test_support::spawn_https_server_issued_by_second_ca().await;
+        let creds = HashMap::from([
+            (KEY_URI.to_string(), server.url.clone()),
+            (KEY_CA_CERT.to_string(), server.ca_bundle_pem),
+        ]);
+        let client = build_client(&creds, ConnectorConfig::default()).unwrap();
+
+        let response = client
+            .request(reqwest::Method::GET, "")
+            .unwrap()
+            .send()
+            .await
+            .expect("server issued by the second CA in CA_CERT must be trusted");
+        assert!(response.status().is_success(), "status: {}", response.status());
+    }
+
+    /// A blank `CA_CERT` is how an unset optional credential arrives from a
+    /// secret: the connection must fall through to the default trust store
+    /// rather than fail. The handling lives in `commons::utils::tls`; this
+    /// guards that the connector routes `CA_CERT` through it.
+    ///
+    /// Input that is non-blank but carries no certificate is rejected there
+    /// too, and covered by that crate's tests.
+    #[test]
+    fn test_build_client_ignores_blank_ca_cert() {
+        let creds = HashMap::from([
+            (KEY_URI.to_string(), "https://example.com".to_string()),
+            (KEY_CA_CERT.to_string(), "   \n".to_string()),
+        ]);
+        assert!(build_client(&creds, ConnectorConfig::default()).is_ok());
     }
 
     #[test]
@@ -617,5 +680,163 @@ mod tests {
             .request(reqwest::Method::GET, "http://example.com/admin")
             .unwrap_err();
         assert!(err.to_string().contains("escape the base URI"));
+    }
+
+    fn make_binary_reader(url: String, max_binary_response_bytes: u64) -> UriReader {
+        let creds = HashMap::from([(KEY_URI.to_string(), url)]);
+        let config = ConnectorConfig {
+            max_binary_response_bytes,
+            ..ConnectorConfig::default()
+        };
+        let client = build_client(&creds, config).unwrap();
+        UriReader {
+            client,
+            binary_limit: config.binary_response_limit(),
+            cached_response: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    fn canned_binary_response(body: &[u8], content_length: bool) -> test_support::CannedHttpResponse {
+        let mut headers = Vec::new();
+        if content_length {
+            headers.push(("content-length".to_string(), body.len().to_string()));
+        }
+        test_support::CannedHttpResponse {
+            status: 200,
+            headers,
+            body: body.to_vec(),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_can_read_binary_rejects_content_length_over_limit() {
+        let body = b"0123456789ABCDEF".to_vec();
+        let responses = HashMap::from([("api/binary.dat".to_string(), canned_binary_response(&body, true))]);
+        let url = test_support::spawn_http_server(responses).await;
+        let reader = make_binary_reader(url, 10);
+
+        let query = Arc::new(BinaryQuery::new("api/binary.dat".to_string()));
+        let err = reader.can_read_binary(query).await.unwrap_err();
+        assert!(matches!(err, ConnectorError::ResponseTooLarge(_)));
+        assert!(
+            err.message()
+                .contains("exceeding the binary download limit of 10 bytes")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_can_read_binary_allows_content_length_within_limit() {
+        let body = b"0123456789".to_vec();
+        let responses = HashMap::from([("api/binary.dat".to_string(), canned_binary_response(&body, true))]);
+        let url = test_support::spawn_http_server(responses).await;
+        let reader = make_binary_reader(url, 10);
+
+        let query = Arc::new(BinaryQuery::new("api/binary.dat".to_string()));
+        assert!(reader.can_read_binary(query).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_can_read_binary_without_content_length_defers_to_read() {
+        let body = b"0123456789ABCDEF".to_vec();
+        let responses = HashMap::from([("api/binary.dat".to_string(), canned_binary_response(&body, false))]);
+        let url = test_support::spawn_http_server(responses).await;
+        let reader = make_binary_reader(url, 10);
+
+        // The HEAD response carries no content-length, so the size check can
+        // only happen while streaming the body.
+        let query = Arc::new(BinaryQuery::new("api/binary.dat".to_string()));
+        assert!(reader.can_read_binary(query).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_read_binary_rejects_content_length_over_limit() {
+        let body = b"0123456789ABCDEF".to_vec();
+        let responses = HashMap::from([("api/binary.dat".to_string(), canned_binary_response(&body, true))]);
+        let url = test_support::spawn_http_server(responses).await;
+        let reader = make_binary_reader(url, 10);
+
+        let query = Arc::new(BinaryQuery::new("api/binary.dat".to_string()));
+        let err = match reader.read_binary(query).await {
+            Err(e) => e,
+            Ok(_) => panic!("expected the oversized download to be rejected"),
+        };
+        assert!(matches!(err, ConnectorError::ResponseTooLarge(_)));
+        assert!(
+            err.message()
+                .contains("exceeding the binary download limit of 10 bytes")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_read_binary_cuts_off_unknown_length_stream() {
+        let body = b"0123456789ABCDEF".to_vec();
+        let responses = HashMap::from([("api/binary.dat".to_string(), canned_binary_response(&body, false))]);
+        let url = test_support::spawn_http_server(responses).await;
+        let reader = make_binary_reader(url, 10);
+
+        let query = Arc::new(BinaryQuery::new("api/binary.dat".to_string()));
+        let mut stream = reader.read_binary(query).await.unwrap();
+
+        let mut batches = 0;
+        let result: Result<(), ConnectorError> = async {
+            while let Some(batch) = futures::TryStreamExt::try_next(&mut stream).await? {
+                batches += 1;
+                assert_eq!(batch.num_columns(), 1);
+            }
+            Ok(())
+        }
+        .await;
+        let err = result.unwrap_err();
+        assert!(matches!(err, ConnectorError::ResponseTooLarge(_)));
+        assert!(err.message().contains("exceeds the binary download limit of 10 bytes"));
+        assert_eq!(batches, 0, "stream must stop once the limit is exceeded");
+    }
+
+    #[tokio::test]
+    async fn test_read_binary_streams_data_within_limit() {
+        let body = b"0123456789".to_vec();
+        let responses = HashMap::from([("api/binary.dat".to_string(), canned_binary_response(&body, true))]);
+        let url = test_support::spawn_http_server(responses).await;
+        let reader = make_binary_reader(url, 10);
+
+        let query = Arc::new(BinaryQuery::new("api/binary.dat".to_string()));
+        let stream = reader.read_binary(query).await.unwrap();
+
+        let mut result = Vec::new();
+        for batch in futures::TryStreamExt::try_collect::<Vec<_>>(stream).await.unwrap() {
+            let col = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow::array::BinaryArray>()
+                .unwrap();
+            for i in 0..col.len() {
+                result.extend_from_slice(col.value(i));
+            }
+        }
+        assert_eq!(result, body);
+    }
+
+    #[tokio::test]
+    async fn test_read_binary_zero_limit_is_unlimited() {
+        let body = b"0123456789ABCDEF".to_vec();
+        let responses = HashMap::from([("api/binary.dat".to_string(), canned_binary_response(&body, true))]);
+        let url = test_support::spawn_http_server(responses).await;
+        let reader = make_binary_reader(url, 0);
+
+        let query = Arc::new(BinaryQuery::new("api/binary.dat".to_string()));
+        let stream = reader.read_binary(query).await.unwrap();
+
+        let mut result = Vec::new();
+        for batch in futures::TryStreamExt::try_collect::<Vec<_>>(stream).await.unwrap() {
+            let col = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow::array::BinaryArray>()
+                .unwrap();
+            for i in 0..col.len() {
+                result.extend_from_slice(col.value(i));
+            }
+        }
+        assert_eq!(result, body);
     }
 }

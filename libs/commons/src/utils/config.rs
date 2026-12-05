@@ -1,17 +1,30 @@
 use std::time::Duration;
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 
+/// GlobalConnectionTypes lists the tenants whose connection types are visible
+/// to every tenant: the DCH service namespace, which holds the built-in
+/// connection types, and the designated global namespaces.
 #[derive(Debug, Deserialize, Clone)]
 pub struct GlobalConnectionTypes {
-    #[serde(rename = "tenant-id")]
-    pub tenant_id: String,
+    #[serde(rename = "tenant-ids", deserialize_with = "non_empty_tenant_ids")]
+    pub tenant_ids: Vec<String>,
 }
 
 impl GlobalConnectionTypes {
-    pub fn new(tenant_id: String) -> Self {
-        Self { tenant_id }
+    pub fn new(tenant_ids: Vec<String>) -> Self {
+        Self { tenant_ids }
     }
+}
+
+fn non_empty_tenant_ids<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    let tenant_ids = Vec::<String>::deserialize(deserializer)?;
+    if tenant_ids.is_empty() || tenant_ids.iter().any(|id| id.is_empty() || id.trim() != id) {
+        return Err(serde::de::Error::custom(
+            "tenant-ids must list at least one tenant, without empty entries or surrounding whitespace",
+        ));
+    }
+    Ok(tenant_ids)
 }
 
 fn default_connection_timeout_secs() -> u64 {
@@ -30,6 +43,13 @@ fn default_chunk_size() -> usize {
     4 * 1024 * 1024
 }
 
+/// Default per-download limit for binary reads: 10 GiB.
+pub const DEFAULT_MAX_BINARY_RESPONSE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+
+fn default_max_binary_response_bytes() -> u64 {
+    DEFAULT_MAX_BINARY_RESPONSE_BYTES
+}
+
 #[derive(Debug, Deserialize, Clone, Copy)]
 pub struct ConnectorConfig {
     #[serde(default = "default_enabled")]
@@ -42,6 +62,8 @@ pub struct ConnectorConfig {
     pub read_timeout_secs: u64,
     #[serde(default = "default_chunk_size")]
     pub chunk_size: usize,
+    #[serde(default = "default_max_binary_response_bytes")]
+    pub max_binary_response_bytes: u64,
 }
 
 fn default_enabled() -> bool {
@@ -56,6 +78,7 @@ impl Default for ConnectorConfig {
             request_timeout_secs: default_request_timeout_secs(),
             read_timeout_secs: default_read_timeout_secs(),
             chunk_size: default_chunk_size(),
+            max_binary_response_bytes: default_max_binary_response_bytes(),
         }
     }
 }
@@ -73,6 +96,12 @@ impl ConnectorConfig {
         Duration::from_secs(self.read_timeout_secs)
     }
 
+    /// The effective per-download limit in bytes for binary reads, or `None`
+    /// when the limit is disabled (`max_binary_response_bytes = 0`).
+    pub fn binary_response_limit(&self) -> Option<u64> {
+        (self.max_binary_response_bytes > 0).then_some(self.max_binary_response_bytes)
+    }
+
     pub fn merge(self, overrides: ConnectorConfigOverride) -> Self {
         Self {
             enabled: overrides.enabled.unwrap_or(self.enabled),
@@ -82,6 +111,9 @@ impl ConnectorConfig {
             request_timeout_secs: overrides.request_timeout_secs.unwrap_or(self.request_timeout_secs),
             read_timeout_secs: overrides.read_timeout_secs.unwrap_or(self.read_timeout_secs),
             chunk_size: overrides.chunk_size.unwrap_or(self.chunk_size),
+            max_binary_response_bytes: overrides
+                .max_binary_response_bytes
+                .unwrap_or(self.max_binary_response_bytes),
         }
     }
 }
@@ -93,4 +125,75 @@ pub struct ConnectorConfigOverride {
     pub request_timeout_secs: Option<u64>,
     pub read_timeout_secs: Option<u64>,
     pub chunk_size: Option<usize>,
+    pub max_binary_response_bytes: Option<u64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ConnectorConfig, ConnectorConfigOverride, DEFAULT_MAX_BINARY_RESPONSE_BYTES, GlobalConnectionTypes};
+
+    #[test]
+    fn test_global_connection_types_lists_tenants() {
+        let config: GlobalConnectionTypes = serde_json::from_str(r#"{"tenant-ids": ["dch", "global-a"]}"#).unwrap();
+        assert_eq!(config.tenant_ids, vec!["dch", "global-a"]);
+    }
+
+    #[test]
+    fn test_global_connection_types_rejects_empty_tenants() {
+        for json in [
+            r#"{"tenant-ids": []}"#,
+            r#"{"tenant-ids": [""]}"#,
+            r#"{"tenant-ids": [" "]}"#,
+            r#"{"tenant-ids": [" opendatahub"]}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<GlobalConnectionTypes>(json).is_err(),
+                "{json} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn test_connector_config_defaults_to_ten_gibibytes() {
+        let config: ConnectorConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(config.max_binary_response_bytes, DEFAULT_MAX_BINARY_RESPONSE_BYTES);
+        assert_eq!(config.max_binary_response_bytes, 10_737_418_240);
+        assert_eq!(config.binary_response_limit(), Some(DEFAULT_MAX_BINARY_RESPONSE_BYTES));
+    }
+
+    #[test]
+    fn test_zero_limit_disables_binary_response_limit() {
+        let config: ConnectorConfig = serde_json::from_str(r#"{"max_binary_response_bytes": 0}"#).unwrap();
+        assert_eq!(config.max_binary_response_bytes, 0);
+        assert_eq!(config.binary_response_limit(), None);
+    }
+
+    #[test]
+    fn test_merge_inherits_unset_fields_from_default() {
+        let merged = ConnectorConfig::default().merge(ConnectorConfigOverride {
+            enabled: Some(false),
+            ..ConnectorConfigOverride::default()
+        });
+        assert!(!merged.enabled);
+        assert_eq!(merged.max_binary_response_bytes, DEFAULT_MAX_BINARY_RESPONSE_BYTES);
+    }
+
+    #[test]
+    fn test_merge_override_wins_over_default() {
+        let merged = ConnectorConfig::default().merge(ConnectorConfigOverride {
+            max_binary_response_bytes: Some(1024),
+            ..ConnectorConfigOverride::default()
+        });
+        assert_eq!(merged.max_binary_response_bytes, 1024);
+        assert_eq!(merged.binary_response_limit(), Some(1024));
+    }
+
+    #[test]
+    fn test_merge_zero_override_disables_limit() {
+        let merged = ConnectorConfig::default().merge(ConnectorConfigOverride {
+            max_binary_response_bytes: Some(0),
+            ..ConnectorConfigOverride::default()
+        });
+        assert_eq!(merged.binary_response_limit(), None);
+    }
 }

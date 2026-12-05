@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use arrow::array::{Array, StringArray};
-use arrow_flight::sql::{Any, Command, CommandStatementQuery, server::FlightSqlService};
+use arrow_flight::sql::{Any, Command, CommandStatementQuery, ProstMessageExt, server::FlightSqlService};
 use arrow_flight::{FlightDescriptor, flight_service_server::FlightServiceServer, sql::client::FlightSqlServiceClient};
 use commons::api::ResourceList;
 use commons::api::ResourceMetadata;
@@ -23,8 +23,9 @@ use flight_service::flight::service::DataIngestionService;
 mod common;
 use common::InMemorySecretStore;
 use futures::TryStreamExt;
+use prost::Message;
 use sqlite_connector::SqliteConnector;
-use sqlx::SqlitePool;
+use sqlx_fips_sqlite as sqlx;
 use std::collections::HashMap;
 use tokio::net::TcpListener;
 use tonic::transport::{Channel, Server};
@@ -54,6 +55,7 @@ impl MetaStoreReader for TestMetaStore {
             },
             resource: DataConnection {
                 name: "test-db".to_string(),
+                description: None,
                 data_connection_type_id: "sqlite".to_string(),
                 format: DataFormat::Tabular,
                 credentials_ref: CredentialsRef {
@@ -90,6 +92,7 @@ impl MetaStoreReader for TestMetaStore {
             },
             resource: DataConnectionType {
                 name: "SQLite".to_string(),
+                label: None,
                 provider: "sqlite".to_string(),
                 description: None,
                 credentials_fields: vec![Field {
@@ -100,7 +103,10 @@ impl MetaStoreReader for TestMetaStore {
                     required: true,
                     enum_values: None,
                     default_value: None,
+                    sensitive: false,
+                    multiple: false,
                 }],
+                tags: None,
             },
             status: Default::default(),
         })
@@ -226,7 +232,7 @@ async fn setup_sqlite_db() -> String {
     let db_path = std::env::temp_dir().join("flight_test.db");
     let url = format!("sqlite://{}?mode=rwc", db_path.display());
 
-    let pool = SqlitePool::connect(&url).await.unwrap();
+    let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
 
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS prompts (
@@ -320,10 +326,7 @@ async fn setup_sqlite_db() -> String {
     url
 }
 
-#[tokio::test]
-async fn test_flight_sql_select_prompts() {
-    let sqlite_url = setup_sqlite_db().await;
-
+async fn sqlite_flight_client(sqlite_url: String) -> FlightSqlServiceClient<Channel> {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
 
@@ -362,8 +365,27 @@ async fn test_flight_sql_select_prompts() {
     let mut client = FlightSqlServiceClient::new(channel);
     client.set_header(X_DATA_CONNECTION_ID, "1234");
     client.set_header(X_TENANT_ID, "default");
+    client
+}
+
+#[tokio::test]
+async fn test_flight_sql_select_prompts() {
+    let sqlite_url = setup_sqlite_db().await;
+    let mut client = sqlite_flight_client(sqlite_url).await;
 
     let flight_info = client.execute("SELECT * FROM prompts".to_string(), None).await.unwrap();
+
+    // GetFlightInfo must echo the request descriptor: Arrow C++ clients
+    // (pyarrow.flight) reject a FlightInfo without one.
+    let expected_descriptor = FlightDescriptor::new_cmd(
+        CommandStatementQuery {
+            query: "SELECT * FROM prompts".to_string(),
+            transaction_id: None,
+        }
+        .as_any()
+        .encode_to_vec(),
+    );
+    assert_eq!(flight_info.flight_descriptor, Some(expected_descriptor));
 
     let endpoint = &flight_info.endpoint[0];
     let ticket = endpoint.ticket.clone().unwrap();
@@ -380,6 +402,21 @@ async fn test_flight_sql_select_prompts() {
             println!("prompt[{}]: {}", i, prompts.value(i));
         }
     }
+}
+
+#[tokio::test]
+async fn test_flight_sql_rejects_random_query() {
+    let database = tempfile::NamedTempFile::new().unwrap();
+    let sqlite_url = format!("sqlite://{}?mode=rwc", database.path().display());
+    let mut client = sqlite_flight_client(sqlite_url).await;
+
+    let error = client.execute("SELECT random()".to_string(), None).await.unwrap_err();
+    let arrow_flight::error::FlightError::Tonic(status) = error else {
+        panic!("expected a tonic status from the Flight SQL client");
+    };
+
+    assert_eq!(status.code(), tonic::Code::Internal);
+    assert_eq!(status.message(), "query execution failed");
 }
 
 #[tokio::test]
@@ -411,11 +448,7 @@ async fn test_disabled_connector_rejects_tabular_read() {
         .unwrap_err();
 
     assert_eq!(error.code(), tonic::Code::Internal);
-    assert!(
-        error
-            .message()
-            .contains("no connector registered for provider 'sqlite'")
-    );
+    assert_eq!(error.message(), "connector configuration error");
 }
 
 #[tokio::test]
@@ -447,9 +480,5 @@ async fn test_disabled_connector_rejects_binary_download() {
         .unwrap_err();
 
     assert_eq!(error.code(), tonic::Code::Internal);
-    assert!(
-        error
-            .message()
-            .contains("no connector registered for provider 'sqlite'")
-    );
+    assert_eq!(error.message(), "connector configuration error");
 }

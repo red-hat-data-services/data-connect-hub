@@ -8,22 +8,84 @@ use commons::api::storage::{FlightDiscoveryStore, MetaStore, MetaStoreReader};
 use serde::Deserialize;
 use sqlx::postgres::{PgConnectOptions, PgSslMode};
 use sqlx::{PgPool, Row};
+use sqlx_fips as sqlx;
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
 use tracing::{error, info, warn};
+use url::Url;
 use uuid::Uuid;
 
 use commons::api::ResourceList;
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct DatabaseConfig {
-    pub url: String,
+    pub url: DatabaseUrl,
+}
+
+/// DatabaseUrl holds a PostgreSQL connection string. Its Display and Debug
+/// implementations render the URL with the password masked, so the string
+/// cannot reach logs or debug output in plaintext. Code that needs the raw
+/// URL (for example to open a connection) must call `expose`.
+#[derive(Clone, Deserialize)]
+#[serde(transparent)]
+pub struct DatabaseUrl(String);
+
+impl DatabaseUrl {
+    /// expose returns the raw connection string. Call it only where the URL
+    /// is consumed, such as building connection options; never for logging.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<&str> for DatabaseUrl {
+    fn from(url: &str) -> Self {
+        Self(url.to_string())
+    }
+}
+
+impl From<String> for DatabaseUrl {
+    fn from(url: String) -> Self {
+        Self(url)
+    }
+}
+
+impl std::fmt::Display for DatabaseUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&redact_db_url(&self.0))
+    }
+}
+
+impl std::fmt::Debug for DatabaseUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&redact_db_url(&self.0))
+    }
+}
+
+/// redact_db_url masks credentials in a database connection URL so it can be
+/// safely logged. The input is returned unchanged only when it parses
+/// successfully and carries no userinfo or query-string password; a fixed
+/// placeholder is returned if parsing or redaction fails.
+fn redact_db_url(url: &str) -> String {
+    let Ok(mut parsed) = Url::parse(url) else {
+        return "[REDACTED DATABASE URL]".to_string();
+    };
+    if parsed.query_pairs().any(|(key, _)| key == "password") {
+        return "[REDACTED DATABASE URL]".to_string();
+    }
+    if parsed.password().is_none() {
+        return url.to_string();
+    }
+    if parsed.set_password(Some("***")).is_err() {
+        return "[REDACTED DATABASE URL]".to_string();
+    }
+    parsed.into()
 }
 
 pub struct PgMetaStore {
     pool: PgPool,
-    global_tenant_id: String,
+    global_tenant_ids: Vec<String>,
 }
 
 const SECRETS_CA_CERT_PATH: &str = "/secrets/postgresql-ca.crt";
@@ -39,14 +101,14 @@ fn map_sqlx_error(e: sqlx::Error) -> MetaStoreError {
 }
 
 impl PgMetaStore {
-    pub async fn new(config: DatabaseConfig, global_tenant_id: String) -> Result<Self, MetaStoreError> {
-        let mut options = PgConnectOptions::from_str(&config.url).map_err(|e| {
+    pub async fn new(config: DatabaseConfig, global_tenant_ids: Vec<String>) -> Result<Self, MetaStoreError> {
+        let mut options = PgConnectOptions::from_str(config.url.expose()).map_err(|e| {
             error!("invalid database URL: {e}");
             MetaStoreError::Connection("invalid database URL".to_string())
         })?;
 
         let has_root_cert = std::env::var("PGSSLROOTCERT").is_ok()
-            || url::Url::parse(&config.url).is_ok_and(|u| {
+            || url::Url::parse(config.url.expose()).is_ok_and(|u| {
                 u.query_pairs()
                     .any(|(k, _)| matches!(k.as_ref(), "sslrootcert" | "ssl-root-cert" | "ssl-ca"))
             });
@@ -70,7 +132,10 @@ impl PgMetaStore {
 
         Self::init_schema(&pool).await?;
 
-        Ok(Self { pool, global_tenant_id })
+        Ok(Self {
+            pool,
+            global_tenant_ids,
+        })
     }
 
     async fn init_schema(pool: &PgPool) -> Result<(), MetaStoreError> {
@@ -96,14 +161,14 @@ impl PgMetaStore {
     )]
     async fn validate_connection_type<'e, E: sqlx::Executor<'e, Database = sqlx::Postgres>>(
         executor: E,
-        global_tenant_id: &str,
+        global_tenant_ids: &[String],
         tenant_id: &str,
         connection_type_id: &str,
     ) -> Result<(), MetaStoreError> {
-        sqlx::query("SELECT 1 FROM data_connection_types WHERE data->'metadata'->>'id' = $1 AND (data->'metadata'->>'tenant_id' = $2 OR data->'metadata'->>'tenant_id' = $3) FOR SHARE")
+        sqlx::query("SELECT 1 FROM data_connection_types WHERE data->'metadata'->>'id' = $1 AND (data->'metadata'->>'tenant_id' = $2 OR data->'metadata'->>'tenant_id' = ANY($3)) FOR SHARE")
             .bind(connection_type_id)
             .bind(tenant_id)
-            .bind(global_tenant_id)
+            .bind(global_tenant_ids)
             .fetch_one(executor)
             .await
             .map_err(|e| match e {
@@ -136,11 +201,14 @@ fn connection_type_in_use_message(uid: &str, count: i64) -> String {
 // returning the parsed resource or None if it is malformed. A blob that fails to
 // deserialize is logged and skipped so a single malformed row does not abort the
 // whole listing.
-fn deserialize_connection_type(value: serde_json::Value, global_tenant_id: &str) -> Option<DataConnectionTypeResource> {
+fn deserialize_connection_type(
+    value: serde_json::Value,
+    global_tenant_ids: &[String],
+) -> Option<DataConnectionTypeResource> {
     match serde_json::from_value::<DataConnectionTypeResource>(value.clone()) {
         Ok(mut dct) => {
-            if let Some(tenant) = dct.metadata.tenant_id.clone()
-                && tenant == global_tenant_id
+            if let Some(tenant) = dct.metadata.tenant_id.as_ref()
+                && global_tenant_ids.contains(tenant)
             {
                 // Discard the tenant field for global connection types
                 dct.metadata.tenant_id = None;
@@ -254,9 +322,9 @@ impl MetaStoreReader for PgMetaStore {
         &self,
         tenant_id: &str,
     ) -> Result<ResourceList<DataConnectionTypeResource>, MetaStoreError> {
-        let rows = sqlx::query("SELECT data FROM data_connection_types WHERE data->'metadata'->>'tenant_id' = $1 OR data->'metadata'->>'tenant_id' = $2")
+        let rows = sqlx::query("SELECT data FROM data_connection_types WHERE data->'metadata'->>'tenant_id' = $1 OR data->'metadata'->>'tenant_id' = ANY($2)")
             .bind(tenant_id)
-            .bind(&self.global_tenant_id)
+            .bind(&self.global_tenant_ids)
             .fetch_all(&self.pool)
             .await
             .map_err(|e| {
@@ -274,7 +342,7 @@ impl MetaStoreReader for PgMetaStore {
                         return None;
                     },
                 };
-                deserialize_connection_type(value, &self.global_tenant_id)
+                deserialize_connection_type(value, &self.global_tenant_ids)
             })
             .collect();
 
@@ -301,10 +369,10 @@ impl MetaStoreReader for PgMetaStore {
         tenant_id: &str,
         id: &str,
     ) -> Result<DataConnectionTypeResource, MetaStoreError> {
-        let row = sqlx::query("SELECT data FROM data_connection_types WHERE data->'metadata'->>'id' = $1 AND (data->'metadata'->>'tenant_id' = $2 OR data->'metadata'->>'tenant_id' = $3)")
+        let row = sqlx::query("SELECT data FROM data_connection_types WHERE data->'metadata'->>'id' = $1 AND (data->'metadata'->>'tenant_id' = $2 OR data->'metadata'->>'tenant_id' = ANY($3))")
             .bind(id)
             .bind(tenant_id)
-            .bind(&self.global_tenant_id)
+            .bind(&self.global_tenant_ids)
             .fetch_one(&self.pool)
             .await
             .map_err(|e| match e {
@@ -353,7 +421,7 @@ impl MetaStore for PgMetaStore {
 
         Self::validate_connection_type(
             &mut *tx,
-            &self.global_tenant_id,
+            &self.global_tenant_ids,
             tenant_id,
             &data_connection.data_connection_type_id,
         )
@@ -441,7 +509,7 @@ impl MetaStore for PgMetaStore {
 
         Self::validate_connection_type(
             &mut *tx,
-            &self.global_tenant_id,
+            &self.global_tenant_ids,
             tenant_id,
             &data_connection.data_connection_type_id,
         )
@@ -627,8 +695,8 @@ impl MetaStore for PgMetaStore {
                         "failed to deserialize connection type; see service logs for details".to_string(),
                     )
                 })?;
-                if let Some(tenant) = dct.metadata.tenant_id.clone()
-                    && tenant == self.global_tenant_id
+                if let Some(tenant) = dct.metadata.tenant_id.as_ref()
+                    && self.global_tenant_ids.contains(tenant)
                 {
                     // Discard the tenant field for global connection types
                     dct.metadata.tenant_id = None;
@@ -1155,7 +1223,7 @@ mod tests {
     fn test_database_config_deserialize_json() {
         let json = r#"{"url": "postgresql://user:pass@localhost:5432/testdb"}"#;
         let config: DatabaseConfig = serde_json::from_str(json).unwrap();
-        assert_eq!(config.url, "postgresql://user:pass@localhost:5432/testdb");
+        assert_eq!(config.url.expose(), "postgresql://user:pass@localhost:5432/testdb");
     }
 
     #[test]
@@ -1170,11 +1238,117 @@ mod tests {
     #[test]
     fn test_database_config_debug() {
         let config = DatabaseConfig {
-            url: "postgresql://localhost/db".to_string(),
+            url: DatabaseUrl::from("postgresql://localhost/db"),
         };
         let debug = format!("{:?}", config);
         assert!(debug.contains("DatabaseConfig"));
         assert!(debug.contains("postgresql://localhost/db"));
+    }
+
+    #[test]
+    fn test_database_url_display_and_debug_mask_password() {
+        let url = DatabaseUrl::from("postgresql://user:secret@localhost:5432/db");
+        assert_eq!(url.to_string(), "postgresql://user:***@localhost:5432/db");
+        assert_eq!(format!("{url:?}"), "postgresql://user:***@localhost:5432/db");
+        assert_eq!(url.expose(), "postgresql://user:secret@localhost:5432/db");
+    }
+
+    #[test]
+    fn test_database_config_debug_masks_password() {
+        let config = DatabaseConfig {
+            url: DatabaseUrl::from("postgresql://user:secret@localhost:5432/db"),
+        };
+        let debug = format!("{:?}", config);
+        assert!(debug.contains("user:***@localhost"));
+        assert!(!debug.contains("secret"));
+    }
+
+    #[test]
+    fn test_redact_db_url_masks_password() {
+        assert_eq!(
+            redact_db_url("postgresql://user:secret@localhost:5432/db"),
+            "postgresql://user:***@localhost:5432/db"
+        );
+    }
+
+    #[test]
+    fn test_redact_db_url_masks_unparsable_url() {
+        assert_eq!(
+            redact_db_url("postgresql://user:secret@localhost:invalid/db"),
+            "[REDACTED DATABASE URL]"
+        );
+    }
+
+    #[test]
+    fn test_redact_db_url_masks_query_password() {
+        assert_eq!(
+            redact_db_url("postgresql://localhost/db?password=secret"),
+            "[REDACTED DATABASE URL]"
+        );
+    }
+
+    #[test]
+    fn test_redact_db_url_masks_percent_encoded_query_password_key() {
+        assert_eq!(
+            redact_db_url("postgresql://localhost/db?pass%77ord=secret"),
+            "[REDACTED DATABASE URL]"
+        );
+    }
+
+    #[test]
+    fn test_redact_db_url_masks_userinfo_and_query_password() {
+        assert_eq!(
+            redact_db_url("postgresql://user:secret@localhost/db?password=query-secret"),
+            "[REDACTED DATABASE URL]"
+        );
+    }
+
+    #[test]
+    fn test_redact_db_url_without_password() {
+        assert_eq!(
+            redact_db_url("postgresql://user@localhost:5432/db"),
+            "postgresql://user@localhost:5432/db"
+        );
+    }
+
+    #[test]
+    fn test_redact_db_url_without_userinfo() {
+        assert_eq!(
+            redact_db_url("postgresql://localhost:5432/db"),
+            "postgresql://localhost:5432/db"
+        );
+    }
+
+    #[test]
+    fn test_redact_db_url_at_in_query_is_not_userinfo() {
+        assert_eq!(
+            redact_db_url("postgresql://localhost:5432/db?x:y@z"),
+            "postgresql://localhost:5432/db?x:y@z"
+        );
+    }
+
+    #[test]
+    fn test_redact_db_url_at_in_path_is_not_userinfo() {
+        assert_eq!(
+            redact_db_url("postgresql://localhost:5432/d:b@x"),
+            "postgresql://localhost:5432/d:b@x"
+        );
+    }
+
+    #[test]
+    fn test_redact_db_url_at_in_fragment_is_not_userinfo() {
+        assert_eq!(
+            redact_db_url("postgresql://localhost:5432/db#a:b@c"),
+            "postgresql://localhost:5432/db#a:b@c"
+        );
+    }
+
+    #[test]
+    fn test_redact_db_url_masks_password_with_at_in_query() {
+        assert_eq!(
+            redact_db_url("postgresql://user:pass@host:5432/db?a:b@c"),
+            "postgresql://user:***@host:5432/db?a:b@c"
+        );
     }
 
     fn valid_connection_type_json(id: &str, tenant_id: Option<&str>) -> serde_json::Value {
@@ -1198,8 +1372,8 @@ mod tests {
 
     #[test]
     fn test_deserialize_connection_type_valid() {
-        let a = deserialize_connection_type(valid_connection_type_json("a", None), "global");
-        let b = deserialize_connection_type(valid_connection_type_json("b", None), "global");
+        let a = deserialize_connection_type(valid_connection_type_json("a", None), &["global".to_string()]);
+        let b = deserialize_connection_type(valid_connection_type_json("b", None), &["global".to_string()]);
         assert!(a.is_some());
         assert!(b.is_some());
     }
@@ -1218,9 +1392,9 @@ mod tests {
                 "credentials_fields": [],
             },
         });
-        assert!(deserialize_connection_type(invalid, "global").is_none());
+        assert!(deserialize_connection_type(invalid, &["global".to_string()]).is_none());
 
-        let good = deserialize_connection_type(valid_connection_type_json("good-1", None), "global");
+        let good = deserialize_connection_type(valid_connection_type_json("good-1", None), &["global".to_string()]);
         assert_eq!(good.unwrap().metadata.id, "good-1");
     }
 
@@ -1247,9 +1421,12 @@ mod tests {
     }
 
     #[test]
-    fn test_deserialize_connection_type_scrubs_global_tenant() {
-        let global = deserialize_connection_type(valid_connection_type_json("g", Some("global")), "global");
-        let tenant = deserialize_connection_type(valid_connection_type_json("t", Some("tenant-a")), "global");
+    fn test_deserialize_connection_type_scrubs_global_tenants() {
+        let globals = ["dch".to_string(), "global".to_string()];
+        let service = deserialize_connection_type(valid_connection_type_json("s", Some("dch")), &globals);
+        let global = deserialize_connection_type(valid_connection_type_json("g", Some("global")), &globals);
+        let tenant = deserialize_connection_type(valid_connection_type_json("t", Some("tenant-a")), &globals);
+        assert_eq!(service.unwrap().metadata.tenant_id, None);
         assert_eq!(global.unwrap().metadata.tenant_id, None);
         assert_eq!(tenant.unwrap().metadata.tenant_id, Some("tenant-a".to_string()));
     }

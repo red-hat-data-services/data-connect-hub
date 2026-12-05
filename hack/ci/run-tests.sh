@@ -23,24 +23,44 @@ DCH_REST_SA=${CI_REST_SA_NAME}
 DCH_INSECURE=true
 DCH_TOKEN_AUDIENCE=${CI_SA_TOKEN_AUDIENCE}
 DCH_NO_ACCESS_NAMESPACE=${CI_NO_ACCESS_NAMESPACE}
+DCH_NEIGHBOR_TENANT_ID=${CI_NEIGHBOR_TENANT_NAMESPACE}
+DCH_METRICS_FROM_POD=true
+DCH_FLIGHT_SERVICE_NAME=${CI_FLIGHT_SERVICE_NAME}
 DCH_FLIGHT_METRICS_URL=http://127.0.0.1:${CI_FLIGHT_METRICS_LOCAL_PORT}
 DCH_REST_METRICS_URL=http://127.0.0.1:${CI_REST_METRICS_LOCAL_PORT}
+DCH_JAEGER_QUERY_URL=http://127.0.0.1:${CI_JAEGER_LOCAL_PORT}
 EOF
 
 
 if has_connector postgres; then
-    tenant_pg_url="postgresql://${CI_TENANT_PG_USER}:${CI_TENANT_PG_PASSWORD}@${CI_TENANT_PG_HOST}.${CI_TENANT_NAMESPACE}.svc:5432/${CI_TENANT_PG_DATABASE}"
-    tenant_pg_ca_cert=""
+    if [[ "$CI_SSL_ENABLED" != "true" ]]; then
+        echo "ERROR: PostgreSQL E2E requires CI_SSL_ENABLED=true for certificate authentication" >&2
+        exit 1
+    fi
+    tenant_pg_url="postgresql://${CI_TENANT_PG_USER}@${CI_TENANT_PG_HOST}.${CI_TENANT_NAMESPACE}.svc:5432/${CI_TENANT_PG_DATABASE}?sslmode=verify-full"
+    tenant_pg_ca_cert="${CI_TEMP_DIR}/dch-tenant-pg-ca.crt"
+    tenant_pg_client_cert="${CI_TEMP_DIR}/dch-tenant-pg-client.crt"
+    tenant_pg_client_key="${CI_TEMP_DIR}/dch-tenant-pg-client.key"
     if [[ "$CI_SSL_ENABLED" == "true" ]]; then
-        tenant_pg_url="${tenant_pg_url}?sslmode=verify-ca"
-        tenant_pg_ca_cert="${CI_TEMP_DIR}/dch-tenant-pg-ca.crt"
         kubectl get secret "${CI_TENANT_PG_HOST}-tls" -n "$CI_TENANT_NAMESPACE" \
             -o jsonpath='{.data.ca\.crt}' | base64 -d > "$tenant_pg_ca_cert"
+        kubectl get secret "${CI_TENANT_PG_HOST}-client-tls" -n "$CI_TENANT_NAMESPACE" \
+            -o jsonpath='{.data.client\.crt}' | base64 -d > "$tenant_pg_client_cert"
+        kubectl get secret "${CI_TENANT_PG_HOST}-client-tls" -n "$CI_TENANT_NAMESPACE" \
+            -o jsonpath='{.data.client\.key}' | base64 -d > "$tenant_pg_client_key"
+        for certificate_file in "$tenant_pg_ca_cert" "$tenant_pg_client_cert" "$tenant_pg_client_key"; do
+            [[ -s "$certificate_file" ]] || {
+                echo "ERROR: PostgreSQL certificate file is empty or missing: $certificate_file" >&2
+                exit 1
+            }
+        done
     fi
     cat >> "$e2e_env_file" <<EOF
 #### PostgreSQL ####
 DCH_TENANT_PG_URL=${tenant_pg_url}
 DCH_TENANT_PG_CA_CERT=${tenant_pg_ca_cert}
+DCH_TENANT_PG_CLIENT_CERT=${tenant_pg_client_cert}
+DCH_TENANT_PG_CLIENT_KEY=${tenant_pg_client_key}
 EOF
 fi
 
@@ -168,6 +188,11 @@ if has_connector uri; then
 DCH_TENANT_URI_DEPLOY_SERVER=true
 EOF
 fi
+
+cat >> "$e2e_env_file" <<EOF
+#### Legacy import ####
+DCH_LEGACY_IMPORT_ENABLED=true
+EOF
 
 echo "E2E config generated: ${e2e_env_file}"
 
