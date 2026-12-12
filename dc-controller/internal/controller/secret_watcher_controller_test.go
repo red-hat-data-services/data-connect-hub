@@ -25,6 +25,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
@@ -74,6 +75,7 @@ var _ = Describe("Secret Watcher Controller", func() {
 				},
 				Annotations: map[string]string{
 					annotationDisplayName:       "My S3 Connection",
+					annotationDescription:       "Team S3 bucket",
 					annotationConnectionTypeRef: "s3",
 				},
 			},
@@ -91,9 +93,22 @@ var _ = Describe("Secret Watcher Controller", func() {
 			_ = k8sClient.Delete(ctx, secret)
 		}
 	}
+	BeforeEach(func() {
+		var ns corev1.Namespace
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: secretNamespace}, &ns)).To(Succeed())
+		if ns.Labels == nil {
+			ns.Labels = map[string]string{}
+		}
+		ns.Labels[labelTenantNamespace] = valueTrue
+		Expect(k8sClient.Update(ctx, &ns)).To(Succeed())
+	})
 
 	AfterEach(func() {
 		cleanup()
+		var ns corev1.Namespace
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: secretNamespace}, &ns)).To(Succeed())
+		delete(ns.Labels, labelTenantNamespace)
+		Expect(k8sClient.Update(ctx, &ns)).To(Succeed())
 	})
 
 	reconciler := func(mock *mockMigrationClient) *SecretWatcherReconciler {
@@ -128,6 +143,7 @@ var _ = Describe("Secret Watcher Controller", func() {
 		Expect(captured.Format).To(Equal("tabular"))
 		Expect(captured.CredentialsRef).NotTo(BeNil())
 		Expect(captured.CredentialsRef.Secret).To(Equal(secretName))
+		Expect(captured.Description).To(HaveValue(Equal("Team S3 bucket")))
 
 		Expect(k8sClient.Get(ctx, secretKey, secret)).To(Succeed())
 		Expect(secret.Annotations[annotationDCHSynced]).To(Equal(valueSyncedTrue))
@@ -151,6 +167,30 @@ var _ = Describe("Secret Watcher Controller", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(captured.Name).To(Equal(secretName))
 	})
+
+	DescribeTable("should omit description when annotation is absent or empty",
+		func(mutate func(*corev1.Secret)) {
+			secret := newSecret()
+			mutate(secret)
+			Expect(k8sClient.Create(ctx, secret)).To(Succeed())
+
+			var captured Connection
+			mock := &mockMigrationClient{
+				createFn: func(_ context.Context, _ string, conn Connection) error {
+					captured = conn
+					return nil
+				},
+			}
+			r := reconciler(mock)
+
+			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: secretKey})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(mock.createCalls).To(Equal(1))
+			Expect(captured.Description).To(BeNil())
+		},
+		Entry("absent", func(s *corev1.Secret) { delete(s.Annotations, annotationDescription) }),
+		Entry("empty", func(s *corev1.Secret) { s.Annotations[annotationDescription] = "" }),
+	)
 
 	It("should skip already-synced Secret", func() {
 		secret := newSecret()
@@ -261,6 +301,47 @@ var _ = Describe("Secret Watcher Controller", func() {
 		Expect(mock.createCalls).To(Equal(1))
 	})
 
+	DescribeTable("should resolve builtin provider alias for connection type",
+		func(typeRef, wantID string) {
+			secret := newSecret()
+			secret.Annotations[annotationConnectionTypeRef] = typeRef
+			Expect(k8sClient.Create(ctx, secret)).To(Succeed())
+
+			var captured Connection
+			mock := &mockMigrationClient{
+				listFn: func(_ context.Context, _ string) ([]ConnectionTypeResource, error) {
+					return []ConnectionTypeResource{
+						{
+							Metadata: ResourceMetadata{ID: "s3-uuid"},
+							Resource: ConnectionType{Name: "S3", Provider: "s3"},
+						},
+						{
+							Metadata: ResourceMetadata{ID: "oci-uuid"},
+							Resource: ConnectionType{Name: "OCI", Provider: "oci"},
+						},
+						{
+							Metadata: ResourceMetadata{ID: "uri-uuid"},
+							Resource: ConnectionType{Name: "URI", Provider: testURIConnector},
+						},
+					}, nil
+				},
+				createFn: func(_ context.Context, _ string, conn Connection) error {
+					captured = conn
+					return nil
+				},
+			}
+			r := reconciler(mock)
+
+			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: secretKey})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(mock.createCalls).To(Equal(1))
+			Expect(captured.DataConnectionTypeID).To(Equal(wantID))
+		},
+		Entry("s3", cmNameS3, "s3-uuid"),
+		Entry("oci-v1", cmNameOCIv1, "oci-uuid"),
+		Entry("uri-v1", cmNameURIv1, "uri-uuid"),
+	)
+
 	It("should not set synced on unexpected REST failure", func() {
 		secret := newSecret()
 		Expect(k8sClient.Create(ctx, secret)).To(Succeed())
@@ -273,7 +354,7 @@ var _ = Describe("Secret Watcher Controller", func() {
 		r := reconciler(mock)
 
 		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: secretKey})
-		Expect(err).NotTo(HaveOccurred())
+		Expect(err).To(MatchError("unexpected error"))
 
 		Expect(k8sClient.Get(ctx, secretKey, secret)).To(Succeed())
 		Expect(secret.Annotations).NotTo(HaveKey(annotationDCHSynced))

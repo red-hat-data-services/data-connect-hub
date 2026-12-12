@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -6,7 +7,7 @@ use crate::query::UriRequest;
 use arrow::array::BinaryArray;
 use arrow::datatypes::{DataType as ArrowDataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
-use commons::api::connections::DataConnectionResource;
+use commons::api::connections::{DataConnectionResource, DataFormat};
 use commons::api::connector::CredentialsResolver;
 use commons::api::connector::{BinaryQuery, DataReader, FlightConnector, Query, QueryOptions, QueryOutput};
 use commons::api::errors::ConnectorError;
@@ -77,13 +78,17 @@ impl UriConnector {
     }
 }
 
-fn build_client(credentials: &HashMap<String, String>, config: ConnectorConfig) -> Result<UriClient, ConnectorError> {
+async fn build_client(
+    credentials: &HashMap<String, String>,
+    config: ConnectorConfig,
+) -> Result<UriClient, ConnectorError> {
     let raw_url = credentials
         .get(KEY_URI)
         .cloned()
         .ok_or_else(|| ConnectorError::ConnectionError(format!("'{KEY_URI}' credential is required")))?;
     let mut base_url =
         url::Url::parse(&raw_url).map_err(|e| ConnectorError::ConnectionError(format!("Invalid URI: {e}")))?;
+    validate_base_url(&base_url, &config)?;
     base_url.set_query(None);
     base_url.set_fragment(None);
     if !base_url.path().ends_with('/') {
@@ -94,12 +99,42 @@ fn build_client(credentials: &HashMap<String, String>, config: ConnectorConfig) 
     let mut builder = reqwest::Client::builder()
         .connect_timeout(config.connection_timeout())
         .read_timeout(config.read_timeout())
-        .timeout(config.request_timeout());
+        .timeout(config.request_timeout())
+        .redirect(reqwest::redirect::Policy::none())
+        // Stated rather than inherited: every TLS backend reqwest can be built
+        // against currently defaults to a 1.2 floor, but the connector's own
+        // policy should be readable here instead of inferred from the backend.
+        .min_tls_version(reqwest::tls::Version::TLS_1_2);
+
+    if !config.allow_all_origins {
+        // Proxy routing can resolve a different destination than the address
+        // validated below, so restricted mode must always connect directly.
+        builder = builder.no_proxy();
+        let port = base_url
+            .port_or_known_default()
+            .ok_or_else(|| ConnectorError::ConnectionError("URI must include a port".to_string()))?;
+        let host = base_url
+            .host_str()
+            .ok_or_else(|| ConnectorError::ConnectionError("URI must include a host".to_string()))?;
+        let addresses = resolve_host(host, port, config.connection_timeout()).await?;
+        if addresses.is_empty() {
+            return Err(ConnectorError::ConnectionError(format!(
+                "URI host '{host}' has no addresses"
+            )));
+        }
+        for address in &addresses {
+            if is_blocked_address(address.ip()) {
+                return Err(ConnectorError::HostRestriction(format!(
+                    "URI resolves to blocked address '{}'",
+                    address.ip()
+                )));
+            }
+        }
+        builder = builder.resolve_to_addrs(host, &addresses);
+    }
 
     if let Some(ca_pem) = credentials.get(KEY_CA_CERT) {
-        let cert = reqwest::tls::Certificate::from_pem(ca_pem.as_bytes())
-            .map_err(|e| ConnectorError::ConnectionError(format!("Invalid CA certificate: {e}")))?;
-        builder = builder.add_root_certificate(cert);
+        builder = commons::utils::tls::add_root_certificates(builder, ca_pem)?;
     }
 
     let http = builder
@@ -120,6 +155,128 @@ fn build_client(credentials: &HashMap<String, String>, config: ConnectorConfig) 
     Ok(UriClient { http, base_url, auth })
 }
 
+fn validate_base_url(base_url: &url::Url, config: &ConnectorConfig) -> Result<(), ConnectorError> {
+    validate_policy(config)?;
+    if !matches!(base_url.scheme(), "http" | "https") {
+        return Err(ConnectorError::ConnectionError(
+            "URI scheme must be http or https".to_string(),
+        ));
+    }
+    if base_url.host_str().is_none() || base_url.username() != "" || base_url.password().is_some() {
+        return Err(ConnectorError::ConnectionError(
+            "URI must contain a host and must not contain user credentials".to_string(),
+        ));
+    }
+    if base_url.query().is_some() || base_url.fragment().is_some() {
+        return Err(ConnectorError::ConnectionError(
+            "URI must not contain a query or fragment".to_string(),
+        ));
+    }
+    if config.allow_all_origins {
+        tracing::warn!("URI connector allow_all_origins is enabled; outbound HTTP(S) destinations are unrestricted");
+        return Ok(());
+    }
+    if config.allowed_origins.is_empty() {
+        return Err(ConnectorError::HostRestriction(
+            "URI origin is not allowed: allowed_origins is empty".to_string(),
+        ));
+    }
+    let origin = origin_key(base_url)?;
+    let allowed = config
+        .allowed_origins
+        .iter()
+        .map(|raw| parse_origin(raw).and_then(|url| origin_key(&url)))
+        .collect::<Result<Vec<_>, _>>()?;
+    if allowed.iter().any(|allowed| allowed == &origin) {
+        Ok(())
+    } else {
+        Err(ConnectorError::HostRestriction(format!(
+            "URI origin '{origin}' is not in allowed_origins"
+        )))
+    }
+}
+
+fn validate_policy(config: &ConnectorConfig) -> Result<(), ConnectorError> {
+    if config.allow_all_origins && !config.allowed_origins.is_empty() {
+        return Err(ConnectorError::ConnectionError(
+            "allow_all_origins and allowed_origins are mutually exclusive".to_string(),
+        ));
+    }
+    for raw in &config.allowed_origins {
+        parse_origin(raw)?;
+    }
+    Ok(())
+}
+
+fn parse_origin(raw: &str) -> Result<url::Url, ConnectorError> {
+    let origin = url::Url::parse(raw)
+        .map_err(|e| ConnectorError::ConnectionError(format!("Invalid allowed origin '{raw}': {e}")))?;
+    if !matches!(origin.scheme(), "http" | "https")
+        || origin.host_str().is_none()
+        || origin.username() != ""
+        || origin.password().is_some()
+        || origin.query().is_some()
+        || origin.fragment().is_some()
+        || (origin.path() != "" && origin.path() != "/")
+    {
+        return Err(ConnectorError::ConnectionError(format!(
+            "Allowed origin '{raw}' must be an HTTP(S) origin without credentials, query, fragment, or path"
+        )));
+    }
+    Ok(origin)
+}
+
+fn origin_key(url: &url::Url) -> Result<String, ConnectorError> {
+    let host = url
+        .host_str()
+        .ok_or_else(|| ConnectorError::ConnectionError("URI must include a host".to_string()))?;
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| ConnectorError::ConnectionError("URI must include a port".to_string()))?;
+    Ok(format!(
+        "{}://{}:{port}",
+        url.scheme().to_ascii_lowercase(),
+        host.to_ascii_lowercase()
+    ))
+}
+
+async fn resolve_host(host: &str, port: u16, timeout: Duration) -> Result<Vec<SocketAddr>, ConnectorError> {
+    let literal = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = literal.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    let addresses = tokio::time::timeout(timeout, tokio::net::lookup_host((host, port)))
+        .await
+        .map_err(|_| ConnectorError::ConnectionError(format!("Timed out resolving URI host '{host}'")))?
+        .map_err(|e| ConnectorError::ConnectionError(format!("Failed to resolve URI host '{host}': {e}")))?;
+    Ok(addresses.collect())
+}
+
+fn is_blocked_address(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            ip.octets() == [100, 100, 100, 200]
+                || ip.is_loopback()
+                || ip.is_link_local()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+        },
+        IpAddr::V6(ip) => {
+            let segments = ip.segments();
+            ip.to_ipv4()
+                .is_some_and(|mapped| is_blocked_address(IpAddr::V4(mapped)))
+                || segments == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254]
+                || ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || (segments[0] & 0xffc0) == 0xfe80
+        },
+    }
+}
+
 const PROVIDER: &str = "uri";
 
 #[async_trait::async_trait]
@@ -130,6 +287,10 @@ impl FlightConnector for UriConnector {
 
     fn description(&self) -> String {
         "URI connector".to_string()
+    }
+
+    fn supported_formats(&self) -> Vec<DataFormat> {
+        vec![DataFormat::Tabular, DataFormat::Binary]
     }
 
     #[tracing::instrument(
@@ -150,13 +311,14 @@ impl FlightConnector for UriConnector {
             .clients
             .try_get_with(cache_key, async {
                 let credentials = credentials_resolver.resolve(data_connection).await?;
-                build_client(&credentials, self.config)
+                build_client(&credentials, self.config.clone()).await
             })
             .await
             .map_err(|e| Arc::try_unwrap(e).unwrap_or_else(|arc| (*arc).clone()))?;
 
         Ok(Arc::new(UriReader {
             client,
+            binary_limit: self.config.binary_response_limit(),
             cached_response: tokio::sync::Mutex::new(None),
         }))
     }
@@ -164,6 +326,7 @@ impl FlightConnector for UriConnector {
 
 struct UriReader {
     client: UriClient,
+    binary_limit: Option<u64>,
     cached_response: tokio::sync::Mutex<Option<CachedResponse>>,
 }
 
@@ -240,15 +403,18 @@ async fn fetch_response(client: &UriClient, request: &UriRequest) -> Result<Cach
     Ok(CachedResponse { format, bytes })
 }
 
-async fn bytes_to_opendal_reader(data: bytes::Bytes) -> Result<opendal::Reader, ConnectorError> {
-    let op = opendal::Operator::new(opendal::services::Memory::default())
-        .map_err(|e| ConnectorError::IOError(format!("Failed to create memory operator: {e}")))?;
-    op.write("data", data)
-        .await
-        .map_err(|e| ConnectorError::IOError(format!("Failed to buffer response: {e}")))?;
-    op.reader("data")
-        .await
-        .map_err(|e| ConnectorError::IOError(format!("Failed to create reader: {e}")))
+/// The response's advertised `Content-Length`, unlike
+/// `reqwest::Response::content_length`, which reports `0` for bodiless `HEAD`
+/// responses regardless of the header.
+fn advertised_content_length(response: &reqwest::Response) -> Option<u64> {
+    response
+        .headers()
+        .get(reqwest::header::CONTENT_LENGTH)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
 }
 
 #[async_trait::async_trait]
@@ -262,20 +428,13 @@ impl DataReader for UriReader {
         let request = UriRequest::parse(query)?;
         let cached = fetch_response(&self.client, &request).await?;
 
+        // The response is already buffered in full, so the readers are fed
+        // from memory rather than through an object-storage reader.
         let schema = match cached.format {
             FileFormat::Json => format_readers::read_json_schema(&cached.bytes, request.data_path.as_deref())?,
-            FileFormat::Csv => {
-                let reader = bytes_to_opendal_reader(cached.bytes.clone()).await?;
-                format_readers::read_csv_schema(reader).await?
-            },
-            FileFormat::JsonLines => {
-                let reader = bytes_to_opendal_reader(cached.bytes.clone()).await?;
-                format_readers::read_jsonl_schema(reader).await?
-            },
-            FileFormat::Parquet => {
-                let reader = bytes_to_opendal_reader(cached.bytes.clone()).await?;
-                format_readers::read_parquet_schema(reader).await?
-            },
+            FileFormat::Csv => format_readers::read_csv_schema_bytes(&cached.bytes)?,
+            FileFormat::JsonLines => format_readers::read_jsonl_schema_bytes(&cached.bytes)?,
+            FileFormat::Parquet => format_readers::read_parquet_schema_bytes(cached.bytes.clone()).await?,
         };
 
         *self.cached_response.lock().await = Some(cached);
@@ -299,18 +458,9 @@ impl DataReader for UriReader {
             FileFormat::Json => {
                 format_readers::read_json_batches(resp.bytes.to_vec(), schema, batch_size, request.data_path.as_deref())
             },
-            FileFormat::Csv => {
-                let reader = bytes_to_opendal_reader(resp.bytes).await?;
-                format_readers::read_csv_batches(reader, &schema, batch_size).await
-            },
-            FileFormat::JsonLines => {
-                let reader = bytes_to_opendal_reader(resp.bytes).await?;
-                format_readers::read_jsonl_batches(reader, &schema, batch_size).await
-            },
-            FileFormat::Parquet => {
-                let reader = bytes_to_opendal_reader(resp.bytes).await?;
-                format_readers::read_parquet_batches(reader, batch_size).await
-            },
+            FileFormat::Csv => format_readers::read_csv_batches_bytes(resp.bytes, &schema, batch_size).await,
+            FileFormat::JsonLines => format_readers::read_jsonl_batches_bytes(resp.bytes, &schema, batch_size).await,
+            FileFormat::Parquet => format_readers::read_parquet_batches_bytes(resp.bytes, batch_size).await,
         }
     }
 
@@ -330,6 +480,15 @@ impl DataReader for UriReader {
         if !status.is_success() {
             return Err(ConnectorError::IOError(format!(
                 "Cannot read '{}': HTTP {status}",
+                query.path
+            )));
+        }
+        if let Some(limit) = self.binary_limit
+            && let Some(length) = advertised_content_length(&response)
+            && length > limit
+        {
+            return Err(ConnectorError::ResponseTooLarge(format!(
+                "'{}' is {length} bytes, exceeding the binary download limit of {limit} bytes",
                 query.path
             )));
         }
@@ -357,15 +516,36 @@ impl DataReader for UriReader {
             )));
         }
 
+        if let Some(limit) = self.binary_limit
+            && let Some(length) = advertised_content_length(&response)
+            && length > limit
+        {
+            return Err(ConnectorError::ResponseTooLarge(format!(
+                "'{}' is {length} bytes, exceeding the binary download limit of {limit} bytes",
+                query.path
+            )));
+        }
+
         let schema = Arc::new(Schema::new(vec![Field::new("data", ArrowDataType::Binary, false)]));
 
         let mut byte_stream = response.bytes_stream();
+        let limit = self.binary_limit;
+        let mut received: u64 = 0;
 
         let stream = async_stream::try_stream! {
             use futures::StreamExt;
             while let Some(result) = byte_stream.next().await {
                 let chunk = result
                     .map_err(|e| ConnectorError::IOError(format!("Stream read error: {e}")))?;
+                if let Some(limit) = limit {
+                    received += chunk.len() as u64;
+                    if received > limit {
+                        Err(ConnectorError::ResponseTooLarge(format!(
+                            "'{}' exceeds the binary download limit of {limit} bytes",
+                            query.path
+                        )))?;
+                    }
+                }
                 let data: &[u8] = &chunk;
                 let array = BinaryArray::from_vec(vec![data]);
                 let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(array)])
@@ -399,7 +579,15 @@ impl DataReader for UriReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow::array::Array;
     use reqwest::header::HeaderValue;
+
+    fn test_config() -> ConnectorConfig {
+        ConnectorConfig {
+            allow_all_origins: true,
+            ..ConnectorConfig::default()
+        }
+    }
 
     #[test]
     fn test_connector_provider() {
@@ -412,51 +600,174 @@ mod tests {
         assert_eq!(connector.provider(), "uri");
     }
 
-    #[test]
-    fn test_build_client_no_auth() {
+    /// `CA_CERT` may be a PEM bundle (intermediate plus root, or service CA plus
+    /// ingress CA). The client must trust every certificate in it, not only the
+    /// first one.
+    #[tokio::test]
+    async fn test_build_client_trusts_every_ca_in_bundle() {
+        let server = test_support::spawn_https_server_issued_by_second_ca().await;
+        let creds = HashMap::from([
+            (KEY_URI.to_string(), server.url.clone()),
+            (KEY_CA_CERT.to_string(), server.ca_bundle_pem),
+        ]);
+        let client = build_client(&creds, test_config()).await.unwrap();
+
+        let response = client
+            .request(reqwest::Method::GET, "")
+            .unwrap()
+            .send()
+            .await
+            .expect("server issued by the second CA in CA_CERT must be trusted");
+        assert!(response.status().is_success(), "status: {}", response.status());
+    }
+
+    /// A blank `CA_CERT` is how an unset optional credential arrives from a
+    /// secret: the connection must fall through to the default trust store
+    /// rather than fail. The handling lives in `commons::utils::tls`; this
+    /// guards that the connector routes `CA_CERT` through it.
+    ///
+    /// Input that is non-blank but carries no certificate is rejected there
+    /// too, and covered by that crate's tests.
+    #[tokio::test]
+    async fn test_build_client_ignores_blank_ca_cert() {
+        let creds = HashMap::from([
+            (KEY_URI.to_string(), "https://example.com".to_string()),
+            (KEY_CA_CERT.to_string(), "   \n".to_string()),
+        ]);
+        assert!(build_client(&creds, test_config()).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_build_client_no_auth() {
         let creds = HashMap::from([(KEY_URI.to_string(), "http://example.com".to_string())]);
-        let client = build_client(&creds, ConnectorConfig::default()).unwrap();
+        let client = build_client(&creds, test_config()).await.unwrap();
         assert_eq!(client.base_url.as_str(), "http://example.com/");
         assert!(matches!(client.auth, UriAuth::None));
     }
 
-    #[test]
-    fn test_build_client_token_auth() {
+    #[tokio::test]
+    async fn test_build_client_token_auth() {
         let creds = HashMap::from([
             (KEY_URI.to_string(), "http://example.com".to_string()),
             (KEY_TOKEN.to_string(), "my-token".to_string()),
         ]);
-        let client = build_client(&creds, ConnectorConfig::default()).unwrap();
+        let client = build_client(&creds, test_config()).await.unwrap();
         assert!(matches!(client.auth, UriAuth::Token { .. }));
     }
 
-    #[test]
-    fn test_build_client_basic_auth() {
+    #[tokio::test]
+    async fn test_build_client_basic_auth() {
         let creds = HashMap::from([
             (KEY_URI.to_string(), "http://example.com".to_string()),
             (KEY_USERNAME.to_string(), "user".to_string()),
             (KEY_PASSWORD.to_string(), "pass".to_string()),
         ]);
-        let client = build_client(&creds, ConnectorConfig::default()).unwrap();
+        let client = build_client(&creds, test_config()).await.unwrap();
         assert!(matches!(client.auth, UriAuth::Basic { .. }));
     }
 
-    #[test]
-    fn test_build_client_token_takes_precedence() {
+    #[tokio::test]
+    async fn test_build_client_token_takes_precedence() {
         let creds = HashMap::from([
             (KEY_URI.to_string(), "http://example.com".to_string()),
             (KEY_TOKEN.to_string(), "my-token".to_string()),
             (KEY_USERNAME.to_string(), "user".to_string()),
             (KEY_PASSWORD.to_string(), "pass".to_string()),
         ]);
-        let client = build_client(&creds, ConnectorConfig::default()).unwrap();
+        let client = build_client(&creds, test_config()).await.unwrap();
         assert!(matches!(client.auth, UriAuth::Token { .. }));
     }
 
-    #[test]
-    fn test_build_client_missing_uri() {
+    #[tokio::test]
+    async fn test_build_client_missing_uri() {
         let creds = HashMap::new();
-        assert!(build_client(&creds, ConnectorConfig::default()).is_err());
+        assert!(build_client(&creds, ConnectorConfig::default()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_build_client_denies_origins_by_default() {
+        let creds = HashMap::from([(KEY_URI.to_string(), "https://example.com".to_string())]);
+        let err = match build_client(&creds, ConnectorConfig::default()).await {
+            Ok(_) => panic!("expected the default policy to deny the origin"),
+            Err(err) => err,
+        };
+        assert!(err.message().contains("allowed_origins is empty"));
+    }
+
+    #[tokio::test]
+    async fn test_build_client_allows_exact_private_ip_origin() {
+        let creds = HashMap::from([(KEY_URI.to_string(), "http://10.20.30.40:8080".to_string())]);
+        let config = ConnectorConfig {
+            allowed_origins: vec!["http://10.20.30.40:8080".to_string()],
+            ..ConnectorConfig::default()
+        };
+        assert!(build_client(&creds, config).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_build_client_allows_exact_private_ipv6_origin() {
+        let creds = HashMap::from([(KEY_URI.to_string(), "http://[fd00::10]:8080".to_string())]);
+        let config = ConnectorConfig {
+            allowed_origins: vec!["http://[fd00::10]:8080".to_string()],
+            ..ConnectorConfig::default()
+        };
+        assert!(build_client(&creds, config).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_build_client_rejects_loopback_even_when_allowlisted() {
+        let creds = HashMap::from([(KEY_URI.to_string(), "http://127.0.0.1:8080".to_string())]);
+        let config = ConnectorConfig {
+            allowed_origins: vec!["http://127.0.0.1:8080".to_string()],
+            ..ConnectorConfig::default()
+        };
+        let err = match build_client(&creds, config).await {
+            Ok(_) => panic!("expected loopback to be blocked"),
+            Err(err) => err,
+        };
+        assert!(err.message().contains("blocked address"));
+    }
+
+    #[tokio::test]
+    async fn test_build_client_rejects_alibaba_metadata_even_when_allowlisted() {
+        let creds = HashMap::from([(KEY_URI.to_string(), "http://100.100.100.200:80".to_string())]);
+        let config = ConnectorConfig {
+            allowed_origins: vec!["http://100.100.100.200:80".to_string()],
+            ..ConnectorConfig::default()
+        };
+        let err = match build_client(&creds, config).await {
+            Ok(_) => panic!("expected Alibaba metadata address to be blocked"),
+            Err(err) => err,
+        };
+        assert!(err.message().contains("blocked address"));
+    }
+
+    #[tokio::test]
+    async fn test_build_client_rejects_aws_ipv6_metadata_even_when_allowlisted() {
+        let creds = HashMap::from([(KEY_URI.to_string(), "http://[fd00:ec2::254]:80".to_string())]);
+        let config = ConnectorConfig {
+            allowed_origins: vec!["http://[fd00:ec2::254]:80".to_string()],
+            ..ConnectorConfig::default()
+        };
+        let err = match build_client(&creds, config).await {
+            Ok(_) => panic!("expected AWS IPv6 metadata address to be blocked"),
+            Err(err) => err,
+        };
+        assert!(err.message().contains("blocked address"));
+    }
+
+    #[tokio::test]
+    async fn test_build_client_rejects_non_http_scheme() {
+        let creds = HashMap::from([(KEY_URI.to_string(), "ftp://example.com".to_string())]);
+        let config = ConnectorConfig {
+            allow_all_origins: true,
+            ..ConnectorConfig::default()
+        };
+        let err = match build_client(&creds, config).await {
+            Ok(_) => panic!("expected the non-HTTP scheme to be rejected"),
+            Err(err) => err,
+        };
+        assert!(err.message().contains("scheme must be http or https"));
     }
 
     #[test]
@@ -557,65 +868,224 @@ mod tests {
         assert!(detect_format(Some(&ct), &request).is_err());
     }
 
-    #[test]
-    fn test_url_join_relative_path() {
+    #[tokio::test]
+    async fn test_url_join_relative_path() {
         let creds = HashMap::from([(KEY_URI.to_string(), "http://example.com".to_string())]);
-        let client = build_client(&creds, ConnectorConfig::default()).unwrap();
+        let client = build_client(&creds, test_config()).await.unwrap();
         let req = client.request(reqwest::Method::GET, "api/data").unwrap();
         assert_eq!(req.build().unwrap().url().as_str(), "http://example.com/api/data");
     }
 
-    #[test]
-    fn test_url_join_trailing_slash_base() {
+    #[tokio::test]
+    async fn test_url_join_trailing_slash_base() {
         let creds = HashMap::from([(KEY_URI.to_string(), "http://example.com/".to_string())]);
-        let client = build_client(&creds, ConnectorConfig::default()).unwrap();
+        let client = build_client(&creds, test_config()).await.unwrap();
         let req = client.request(reqwest::Method::GET, "api/data").unwrap();
         assert_eq!(req.build().unwrap().url().as_str(), "http://example.com/api/data");
     }
 
-    #[test]
-    fn test_url_join_base_with_path_prefix() {
+    #[tokio::test]
+    async fn test_url_join_base_with_path_prefix() {
         let creds = HashMap::from([(KEY_URI.to_string(), "http://example.com/v1".to_string())]);
-        let client = build_client(&creds, ConnectorConfig::default()).unwrap();
+        let client = build_client(&creds, test_config()).await.unwrap();
         let req = client.request(reqwest::Method::GET, "data").unwrap();
         assert_eq!(req.build().unwrap().url().as_str(), "http://example.com/v1/data");
     }
 
-    #[test]
-    fn test_url_rejects_absolute_url_with_scheme() {
+    #[tokio::test]
+    async fn test_url_rejects_absolute_url_with_scheme() {
         let creds = HashMap::from([(KEY_URI.to_string(), "http://example.com".to_string())]);
-        let client = build_client(&creds, ConnectorConfig::default()).unwrap();
+        let client = build_client(&creds, test_config()).await.unwrap();
         let err = client
             .request(reqwest::Method::GET, "https://evil.com/steal")
             .unwrap_err();
         assert!(err.to_string().contains("escape the base URI"));
     }
 
-    #[test]
-    fn test_url_scheme_colon_treated_as_relative() {
+    #[tokio::test]
+    async fn test_url_scheme_colon_treated_as_relative() {
         let creds = HashMap::from([(KEY_URI.to_string(), "http://example.com".to_string())]);
-        let client = build_client(&creds, ConnectorConfig::default()).unwrap();
+        let client = build_client(&creds, test_config()).await.unwrap();
         let req = client.request(reqwest::Method::GET, "http:evil.com").unwrap();
         assert_eq!(req.build().unwrap().url().host_str(), Some("example.com"));
     }
 
-    #[test]
-    fn test_url_rejects_different_port() {
+    #[tokio::test]
+    async fn test_url_rejects_different_port() {
         let creds = HashMap::from([(KEY_URI.to_string(), "http://example.com:8080".to_string())]);
-        let client = build_client(&creds, ConnectorConfig::default()).unwrap();
+        let client = build_client(&creds, test_config()).await.unwrap();
         let err = client
             .request(reqwest::Method::GET, "http://example.com:9090/x")
             .unwrap_err();
         assert!(err.to_string().contains("escape the base URI"));
     }
 
-    #[test]
-    fn test_url_rejects_path_escape() {
+    #[tokio::test]
+    async fn test_url_rejects_path_escape() {
         let creds = HashMap::from([(KEY_URI.to_string(), "http://example.com/v1".to_string())]);
-        let client = build_client(&creds, ConnectorConfig::default()).unwrap();
+        let client = build_client(&creds, test_config()).await.unwrap();
         let err = client
             .request(reqwest::Method::GET, "http://example.com/admin")
             .unwrap_err();
         assert!(err.to_string().contains("escape the base URI"));
+    }
+
+    async fn make_binary_reader(url: String, max_binary_response_bytes: u64) -> UriReader {
+        let creds = HashMap::from([(KEY_URI.to_string(), url)]);
+        let config = ConnectorConfig {
+            max_binary_response_bytes,
+            allow_all_origins: true,
+            ..ConnectorConfig::default()
+        };
+        let client = build_client(&creds, config.clone()).await.unwrap();
+        UriReader {
+            client,
+            binary_limit: config.binary_response_limit(),
+            cached_response: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    fn canned_binary_response(body: &[u8], content_length: bool) -> test_support::CannedHttpResponse {
+        let mut headers = Vec::new();
+        if content_length {
+            headers.push(("content-length".to_string(), body.len().to_string()));
+        }
+        test_support::CannedHttpResponse {
+            status: 200,
+            headers,
+            body: body.to_vec(),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_can_read_binary_rejects_content_length_over_limit() {
+        let body = b"0123456789ABCDEF".to_vec();
+        let responses = HashMap::from([("api/binary.dat".to_string(), canned_binary_response(&body, true))]);
+        let url = test_support::spawn_http_server(responses).await;
+        let reader = make_binary_reader(url, 10).await;
+
+        let query = Arc::new(BinaryQuery::new("api/binary.dat".to_string()));
+        let err = reader.can_read_binary(query).await.unwrap_err();
+        assert!(matches!(err, ConnectorError::ResponseTooLarge(_)));
+        assert!(
+            err.message()
+                .contains("exceeding the binary download limit of 10 bytes")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_can_read_binary_allows_content_length_within_limit() {
+        let body = b"0123456789".to_vec();
+        let responses = HashMap::from([("api/binary.dat".to_string(), canned_binary_response(&body, true))]);
+        let url = test_support::spawn_http_server(responses).await;
+        let reader = make_binary_reader(url, 10).await;
+
+        let query = Arc::new(BinaryQuery::new("api/binary.dat".to_string()));
+        assert!(reader.can_read_binary(query).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_can_read_binary_without_content_length_defers_to_read() {
+        let body = b"0123456789ABCDEF".to_vec();
+        let responses = HashMap::from([("api/binary.dat".to_string(), canned_binary_response(&body, false))]);
+        let url = test_support::spawn_http_server(responses).await;
+        let reader = make_binary_reader(url, 10).await;
+
+        // The HEAD response carries no content-length, so the size check can
+        // only happen while streaming the body.
+        let query = Arc::new(BinaryQuery::new("api/binary.dat".to_string()));
+        assert!(reader.can_read_binary(query).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_read_binary_rejects_content_length_over_limit() {
+        let body = b"0123456789ABCDEF".to_vec();
+        let responses = HashMap::from([("api/binary.dat".to_string(), canned_binary_response(&body, true))]);
+        let url = test_support::spawn_http_server(responses).await;
+        let reader = make_binary_reader(url, 10).await;
+
+        let query = Arc::new(BinaryQuery::new("api/binary.dat".to_string()));
+        let err = match reader.read_binary(query).await {
+            Err(e) => e,
+            Ok(_) => panic!("expected the oversized download to be rejected"),
+        };
+        assert!(matches!(err, ConnectorError::ResponseTooLarge(_)));
+        assert!(
+            err.message()
+                .contains("exceeding the binary download limit of 10 bytes")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_read_binary_cuts_off_unknown_length_stream() {
+        let body = b"0123456789ABCDEF".to_vec();
+        let responses = HashMap::from([("api/binary.dat".to_string(), canned_binary_response(&body, false))]);
+        let url = test_support::spawn_http_server(responses).await;
+        let reader = make_binary_reader(url, 10).await;
+
+        let query = Arc::new(BinaryQuery::new("api/binary.dat".to_string()));
+        let mut stream = reader.read_binary(query).await.unwrap();
+
+        let mut batches = 0;
+        let result: Result<(), ConnectorError> = async {
+            while let Some(batch) = futures::TryStreamExt::try_next(&mut stream).await? {
+                batches += 1;
+                assert_eq!(batch.num_columns(), 1);
+            }
+            Ok(())
+        }
+        .await;
+        let err = result.unwrap_err();
+        assert!(matches!(err, ConnectorError::ResponseTooLarge(_)));
+        assert!(err.message().contains("exceeds the binary download limit of 10 bytes"));
+        assert_eq!(batches, 0, "stream must stop once the limit is exceeded");
+    }
+
+    #[tokio::test]
+    async fn test_read_binary_streams_data_within_limit() {
+        let body = b"0123456789".to_vec();
+        let responses = HashMap::from([("api/binary.dat".to_string(), canned_binary_response(&body, true))]);
+        let url = test_support::spawn_http_server(responses).await;
+        let reader = make_binary_reader(url, 10).await;
+
+        let query = Arc::new(BinaryQuery::new("api/binary.dat".to_string()));
+        let stream = reader.read_binary(query).await.unwrap();
+
+        let mut result = Vec::new();
+        for batch in futures::TryStreamExt::try_collect::<Vec<_>>(stream).await.unwrap() {
+            let col = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow::array::BinaryArray>()
+                .unwrap();
+            for i in 0..col.len() {
+                result.extend_from_slice(col.value(i));
+            }
+        }
+        assert_eq!(result, body);
+    }
+
+    #[tokio::test]
+    async fn test_read_binary_zero_limit_is_unlimited() {
+        let body = b"0123456789ABCDEF".to_vec();
+        let responses = HashMap::from([("api/binary.dat".to_string(), canned_binary_response(&body, true))]);
+        let url = test_support::spawn_http_server(responses).await;
+        let reader = make_binary_reader(url, 0).await;
+
+        let query = Arc::new(BinaryQuery::new("api/binary.dat".to_string()));
+        let stream = reader.read_binary(query).await.unwrap();
+
+        let mut result = Vec::new();
+        for batch in futures::TryStreamExt::try_collect::<Vec<_>>(stream).await.unwrap() {
+            let col = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow::array::BinaryArray>()
+                .unwrap();
+            for i in 0..col.len() {
+                result.extend_from_slice(col.value(i));
+            }
+        }
+        assert_eq!(result, body);
     }
 }

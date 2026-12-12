@@ -14,10 +14,12 @@ directly so the action dispatch is covered end to end.
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.flight as flight
 import pytest
+
 from data_connect_hub import DataConnectClient
 
 CHECK_DATA_CONNECTION = "CheckDataConnection"
@@ -36,21 +38,24 @@ def _flight_client_and_options(
 
 def _connection_headers(dch_client: DataConnectClient, connection_id: str) -> flight.FlightCallOptions:
     fc = dch_client._require_flight()
-    headers = [
-        *fc._call_options().headers,
-        (b"x-data-connection-id", connection_id.encode()),
-    ]
-    return flight.FlightCallOptions(headers=headers)
+    return flight.FlightCallOptions(headers=[*fc._flight_headers(), (b"x-data-connection-id", connection_id.encode())])
 
 
-def _credentials_body(dct_id: str, secret_uri: str, ca_cert: str | None = None) -> bytes:
-    # Only emit the CA key when a certificate is supplied, so a plain
-    # "URI only" body still exercises the no-SSL / require path.
+def _credentials_body(
+    dct_id: str,
+    secret_uri: str,
+    ca_cert: str | None = None,
+    client_cert: str | None = None,
+    client_key: str | None = None,
+) -> bytes:
     keys = ["data_connection_type_id", "secret.URI"]
     values = [dct_id, secret_uri]
     if ca_cert:
         keys.append("secret.CA_CERT")
         values.append(ca_cert)
+    if client_cert and client_key:
+        keys.extend(["secret.CLIENT_CERT", "secret.CLIENT_KEY"])
+        values.extend([client_cert, client_key])
     batch = pa.RecordBatch.from_arrays(
         [pa.array(keys, type=pa.utf8()), pa.array(values, type=pa.utf8())],
         names=["key", "value"],
@@ -63,9 +68,7 @@ def _credentials_body(dct_id: str, secret_uri: str, ca_cert: str | None = None) 
     return sink.getvalue().to_pybytes()
 
 
-def _get_supported_connectors(
-    client: flight.FlightClient, options: flight.FlightCallOptions
-) -> list[str]:
+def _get_supported_connectors(client: flight.FlightClient, options: flight.FlightCallOptions) -> list[str]:
     """Run the GetSupportedConnectors action and return the connector names.
 
     The action body is an Arrow IPC stream with ``name``/``description``
@@ -80,9 +83,7 @@ def _get_supported_connectors(
 
 
 class TestFlightActions:
-    def test_list_actions_includes_check_data_connection(
-        self, dch_client: DataConnectClient
-    ) -> None:
+    def test_list_actions_includes_check_data_connection(self, dch_client: DataConnectClient) -> None:
         client, options = _flight_client_and_options(dch_client)
         try:
             actions = list(client.list_actions(options))
@@ -93,9 +94,7 @@ class TestFlightActions:
         finally:
             client.close()
 
-    def test_get_supported_connectors_returns_expected_connectors(
-        self, dch_client: DataConnectClient
-    ) -> None:
+    def test_get_supported_connectors_returns_expected_connectors(self, dch_client: DataConnectClient) -> None:
         """Actually run the GetSupportedConnectors action handler.
 
         Unlike ``list_actions`` (which only declares actions), this triggers
@@ -118,9 +117,7 @@ class TestFlightActions:
         finally:
             client.close()
 
-    def test_check_data_connection_existing(
-        self, dch_client: DataConnectClient, pg_flight_connection: str
-    ) -> None:
+    def test_check_data_connection_existing(self, dch_client: DataConnectClient, pg_flight_connection: str) -> None:
         client = _flight_connect(dch_client)
         options = _connection_headers(dch_client, pg_flight_connection)
         try:
@@ -129,13 +126,9 @@ class TestFlightActions:
         finally:
             client.close()
 
-    def test_check_data_connection_nonexistent_fails(
-        self, dch_client: DataConnectClient
-    ) -> None:
+    def test_check_data_connection_nonexistent_fails(self, dch_client: DataConnectClient) -> None:
         client = _flight_connect(dch_client)
-        options = _connection_headers(
-            dch_client, "00000000-0000-0000-0000-000000000000"
-        )
+        options = _connection_headers(dch_client, "00000000-0000-0000-0000-000000000000")
         try:
             with pytest.raises((flight.FlightServerError, pa.ArrowKeyError)):
                 list(client.do_action(flight.Action(CHECK_DATA_CONNECTION, b""), options))
@@ -162,20 +155,30 @@ class TestFlightActions:
         if not pg_url:
             pytest.skip("DCH_TENANT_PG_URL not set (raw PG URL needed)")
 
-        # When SSL is enabled with verification (sslmode=verify-ca), load the
-        # tenant CA certificate so the postgres connector can verify the server
-        # certificate. DCH_TENANT_PG_CA_CERT holds the local file path emitted
-        # by __dch_generate_e2e_env; it may be empty for require/prefer modes.
+        # PostgreSQL now requires sslmode=verify-full. DCH_TENANT_PG_CA_CERT
+        # must point to the CA that signed the server certificate. Client
+        # certificate paths are present when PostgreSQL uses cert auth.
         ca_cert = ""
         ca_cert_path = os.environ.get("DCH_TENANT_PG_CA_CERT")
         if ca_cert_path and os.path.exists(ca_cert_path):
             with open(ca_cert_path, encoding="utf-8") as f:
                 ca_cert = f.read()
+        client_cert = client_key = None
+        client_cert_path = os.environ.get("DCH_TENANT_PG_CLIENT_CERT")
+        client_key_path = os.environ.get("DCH_TENANT_PG_CLIENT_KEY")
+        if (
+            client_cert_path
+            and client_key_path
+            and Path(client_cert_path).is_file()
+            and Path(client_key_path).is_file()
+        ):
+            client_cert = Path(client_cert_path).read_text()
+            client_key = Path(client_key_path).read_text()
 
         conn = rest_client.get_connection(pg_flight_connection)
         dct_id = conn.data_connection_type_id
 
-        body = _credentials_body(dct_id, pg_url, ca_cert)
+        body = _credentials_body(dct_id, pg_url, ca_cert, client_cert, client_key)
 
         client = _flight_connect(dch_client)
         # No x-data-connection-id: CheckCredentials resolves by connection
@@ -187,9 +190,7 @@ class TestFlightActions:
         finally:
             client.close()
 
-    def test_unknown_action_fails(
-        self, dch_client: DataConnectClient
-    ) -> None:
+    def test_unknown_action_fails(self, dch_client: DataConnectClient) -> None:
         client, options = _flight_client_and_options(dch_client)
         try:
             with pytest.raises((flight.FlightServerError, pa.ArrowInvalid)):
