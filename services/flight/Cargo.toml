@@ -2,6 +2,8 @@
 name = "flight-service"
 version = "0.1.0"
 edition = "2024"
+license.workspace = true
+publish = false
 
 [lints]
 workspace = true
@@ -34,10 +36,11 @@ neo4j-connector = { workspace = true, optional = true }
 uri-connector = { workspace = true, optional = true }
 async-trait = { workspace = true }
 commons = { workspace = true }
+fips-utils = { workspace = true }
 pg-meta-store = { workspace = true }
 arrow = { workspace = true }
 arrow-flight = { workspace = true, features = ["flight-sql"] }
-tonic = { workspace = true, features = ["tls-aws-lc"] }
+tonic = { workspace = true, features = ["tls-native-roots"] }
 tonic-health = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "fs", "signal"] }
 futures = { workspace = true }
@@ -57,6 +60,7 @@ anyhow = { workspace = true }
 kube-utils = { workspace = true }
 tower = { workspace = true }
 rustls = { workspace = true }
+tokio-rustls = { workspace = true }
 http = { workspace = true }
 http-body = { workspace = true }
 http-body-util = { workspace = true }
@@ -66,7 +70,9 @@ metrics = { workspace = true }
 metrics-exporter-prometheus = { workspace = true }
 
 [dev-dependencies]
-sqlx = { workspace = true }
-opendal = { workspace = true }
+sqlx-fips-sqlite = { workspace = true }
+test-support = { workspace = true }
 parquet = { workspace = true }
 arrow-csv = { workspace = true }
+rcgen = { workspace = true }
+tempfile = { workspace = true }

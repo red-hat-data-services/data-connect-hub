@@ -2,6 +2,8 @@
 name = "rest-service"
 version = "0.1.0"
 edition = "2024"
+license.workspace = true
+publish = false
 
 [lints]
 workspace = true
@@ -20,8 +22,9 @@ arrow-flight = { workspace = true, features = ["flight-sql"] }
 futures = { workspace = true }
 prost = { workspace = true }
 commons = { workspace = true }
+fips-utils = { workspace = true }
 pg-meta-store = { workspace = true }
-tonic = { workspace = true, features = ["tls-aws-lc"] }
+tonic = { workspace = true, features = ["tls-native-roots"] }
 rustls = { workspace = true }
 config = { workspace = true }
 anyhow = { workspace = true }
@@ -31,6 +34,7 @@ kube-utils = { workspace = true }
 tokio = { workspace = true }
 url = { workspace = true }
 chrono = { workspace = true }
+uuid = { workspace = true }
 opentelemetry = { workspace = true }
 opentelemetry_sdk = { workspace = true }
 opentelemetry-otlp = { workspace = true }
@@ -42,3 +46,4 @@ metrics-exporter-prometheus = { workspace = true }
 [dev-dependencies]
 actix-rt = "2"
 async-trait = { workspace = true }
+tempfile = { workspace = true }

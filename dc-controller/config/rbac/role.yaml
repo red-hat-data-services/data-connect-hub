@@ -8,7 +8,6 @@ rules:
   - ""
   resources:
   - configmaps
-  - secrets
   - serviceaccounts
   - services
   verbs:
@@ -18,6 +17,14 @@ rules:
   - list
   - patch
   - update
+  - watch
+- apiGroups:
+  - ""
+  resources:
+  - namespaces
+  verbs:
+  - get
+  - list
   - watch
 - apiGroups:
   - apps
@@ -57,40 +64,50 @@ rules:
   resources:
   - data-connection-types
   - data-connections
-  - data-store
-  - flight-services
   verbs:
   - create
   - delete
   - get
-  - list
   - patch
-  - post
-  - put
-  - update
-  - watch
+- apiGroups:
+  - dataconnecthub.opendatahub.io
+  resources:
+  - data-store
+  verbs:
+  - get
 - apiGroups:
   - dataconnecthub.opendatahub.io
   resources:
   - dataconnectservices
   verbs:
-  - create
-  - delete
   - get
   - list
-  - patch
   - update
   - watch
 - apiGroups:
   - dataconnecthub.opendatahub.io
   resources:
   - dataconnectservices/finalizers
+  - dataconnectservices/status
   verbs:
   - update
 - apiGroups:
   - dataconnecthub.opendatahub.io
   resources:
-  - dataconnectservices/status
+  - flight-services
+  verbs:
+  - create
+- apiGroups:
+  - dataconnecthub.opendatahub.io
+  resources:
+  - initdataconnections
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - dataconnecthub.opendatahub.io
+  resources:
   - initdataconnections/status
   - initdataconnectiontypes/status
   verbs:
@@ -100,12 +117,20 @@ rules:
 - apiGroups:
   - dataconnecthub.opendatahub.io
   resources:
-  - initdataconnections
   - initdataconnectiontypes
   verbs:
+  - create
+  - delete
   - get
   - list
   - watch
+- apiGroups:
+  - events.k8s.io
+  resources:
+  - events
+  verbs:
+  - create
+  - patch
 - apiGroups:
   - gateway.networking.k8s.io
   resources:
@@ -118,6 +143,7 @@ rules:
   - gateway.networking.k8s.io
   resources:
   - httproutes
+  - referencegrants
   verbs:
   - create
   - delete
@@ -170,4 +196,96 @@ rules:
   - list
   - patch
   - update
+  - watch
+- apiGroups:
+  - rbac.authorization.k8s.io
+  resourceNames:
+  - dch-flight-service-secret-access
+  - dch-rest-service-secret-access
+  resources:
+  - clusterroles
+  # Exact-name Secret delegation; checked by generation and API authorization tests.
+  verbs: # nosemgrep: k8s-rbac-dangerous-verbs
+  - bind
+  - escalate
+- apiGroups:
+  - rbac.authorization.k8s.io
+  resourceNames:
+  - dch-secret-export
+  resources:
+  - clusterroles
+  # Exact-name Secret delegation; checked by generation and API authorization tests.
+  verbs: # nosemgrep: k8s-rbac-dangerous-verbs
+  - escalate
+- apiGroups:
+  - rbac.authorization.k8s.io
+  resourceNames:
+  - dch-controller-infrastructure-secret-reader
+  - dch-controller-migration
+  resources:
+  - rolebindings
+  verbs:
+  - delete
+  - patch
+  - update
+- apiGroups:
+  - rbac.authorization.k8s.io
+  resourceNames:
+  - dch-global-flight-service-secret-access
+  - dch-global-read
+  - dch-global-read-write
+  - dch-global-rest-service-secret-access
+  resources:
+  - rolebindings
+  verbs:
+  - delete
+  - patch
+  - update
+- apiGroups:
+  - rbac.authorization.k8s.io
+  resourceNames:
+  - dch-rest-service-secret-access
+  resources:
+  - rolebindings
+  verbs:
+  - delete
+  - patch
+  - update
+- apiGroups:
+  - rbac.authorization.k8s.io
+  resources:
+  - rolebindings
+  - roles
+  verbs:
+  - create
+  - get
+  - list
+  - watch
+- apiGroups:
+  - rbac.authorization.k8s.io
+  resourceNames:
+  - dch-controller-infrastructure-secret-reader
+  - dch-controller-migration
+  resources:
+  - roles
+  # Exact-name Secret delegation; checked by generation and API authorization tests.
+  verbs: # nosemgrep: k8s-rbac-dangerous-verbs
+  - bind
+  - delete
+  - escalate
+  - patch
+  - update
+- apiGroups:
+  - route.openshift.io
+  resources:
+  - routes
+  verbs:
+  - get
+- apiGroups:
+  - services.platform.opendatahub.io
+  resources:
+  - auths
+  verbs:
+  - get
+  - list
   - watch
