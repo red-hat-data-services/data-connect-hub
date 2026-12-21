@@ -29,6 +29,7 @@ contentOrigin:
 #   openssl-devel  - headers/libs for openssl-sys (native-tls)
 packages:
   - cargo
+  - rust
   - gcc
   - gcc-c++
   - make
