@@ -31,9 +31,11 @@ data-connect-hub/
 ├── config/                    Kustomize deployment configs
 ├── hack/                      Scripts and Python tooling
 ├── docs/                      Documentation and proposals
+├── .cargo/                    cargo-audit configuration
 ├── Cargo.toml                 Workspace manifest
 ├── Makefile                   Build, test, lint, container targets
 ├── clippy.toml                Clippy configuration
+├── deny.toml                  cargo-deny configuration
 ├── rustfmt.toml               Rustfmt configuration
 └── rust-toolchain.toml        Rust toolchain pinning
 ```
@@ -41,6 +43,7 @@ data-connect-hub/
 ## Prerequisites
 
 - Rust 1.96+
+- cargo-audit and cargo-deny (for `make audit` supply chain checks)
 - PostgreSQL (for metadata storage and integration testing)
 - Podman or Docker (for container builds)
 
@@ -118,7 +121,7 @@ address = "127.0.0.1"
 port = 8080
 
 [global-connection-types]
-tenant-id = "default"
+tenant-ids = ["default"]
 
 # Optional: Prometheus metrics on http://<address>:<port>/metrics
 [metrics]
@@ -147,7 +150,7 @@ batch_size = 512
 max_rows = 1000000
 
 [global-connection-types]
-tenant-id = "default"
+tenant-ids = ["default"]
 
 [tls]
 # cert_file = "/etc/tls/private/tls.crt"
@@ -161,14 +164,21 @@ enabled = false
 
 [connectors.default]
 connection_timeout_secs = 10
+# Statement execution cap (postgres, sqlite connectors); 0 = disabled
 request_timeout_secs = 30
+# Maximum wait for downstream demand on tabular and binary Flight streams; also
+# bounds each upstream read for HTTP-based connectors. 0 = unset (inherit / 30s)
 read_timeout_secs = 30
+# Maximum bytes per binary download (s3, uri connectors); 0 = unlimited
+max_binary_response_bytes = 10737418240
 
 # Per-connector overrides (optional, inherits from [connectors.default]):
 # [connectors.postgres]
 # connection_timeout_secs = 30
 # request_timeout_secs = 60
 # read_timeout_secs = 30
+# [connectors.s3]
+# max_binary_response_bytes = 0
 ```
 
 #### 3. Start a service
@@ -225,6 +235,10 @@ grpcurl -plaintext localhost:50051 grpc.health.v1.Health/Check
 | POST   | `/api/v1alpha1/data/test/credentials`                             | Test credentials without persisting            |
 | POST   | `/api/v1alpha1/audit/data-connection-types`                       | Audit all connection types via flight service  |
 
+## FIPS readiness
+
+Data Connect Hub is FIPS ready. The service images include the RHEL OpenSSL FIPS provider and set `OPENSSL_CONF` to a bundled configuration that activates it by default. All crypto is routed through the RHEL OpenSSL FIPS provider, independently of host OpenSSL configuration.
+
 ## Container Images
 
 Each service has its own `Containerfile` with multi-stage builds and dependency caching.
@@ -254,12 +268,12 @@ Run `make help` for the full list. Key targets:
 | `check`               | `cargo check --workspace`                          |
 | `clean`               | `cargo clean`                                      |
 | `test`                | Run all tests                                      |
-| `test-unit`           | Unit tests (commons, connectors, kube-utils, pg-meta-store, rest) |
+| `test-unit`           | Unit tests (commons, connectors, kube-utils, pg-meta-store, rest, flight) |
 | `test-integration`    | Integration tests (flight-service)                 |
 | `lint`                | Clippy + rustfmt check                             |
 | `fmt`                 | Format all crates                                  |
 | `doc`                 | Rustdoc with `-D warnings`                         |
-| `audit`               | `cargo audit`                                      |
+| `audit`               | `cargo audit` + `cargo deny check`                 |
 | `check-dco`           | Verify DCO sign-off on commits                     |
 | `container-flight`    | Build flight-service container image               |
 | `container-rest`      | Build rest-service container image                 |
@@ -270,6 +284,7 @@ Run `make help` for the full list. Key targets:
 | `setup-hooks`         | Install git pre-commit hooks                       |
 | `sdk-install`         | Install SDK in editable mode with dev deps         |
 | `sdk-test`            | Run SDK unit tests with coverage                   |
+| `sdk-test-min`        | Run SDK unit tests on minimum dependency versions  |
 | `sdk-lint`            | Lint and format-check SDK                          |
 | `sdk-fmt`             | Format SDK code                                    |
 | `sdk-typecheck`       | Run mypy on SDK                                    |

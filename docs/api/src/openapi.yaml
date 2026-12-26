@@ -112,6 +112,13 @@ paths:
         credentials, a missing connection type returns `404`; for a
         `credentials_ref`, it returns `422`.
 
+        When the server cannot create the secret for inline credentials, it
+        returns `cannot_create_secret` with the Kubernetes error in the
+        message: `409` when the secret already exists, `422` when the secret
+        name or keys are invalid or the tenant namespace does not exist, `503`
+        when the Kubernetes API is unavailable, and `500` for other failures,
+        such as missing RBAC for the DCH service account.
+
         Accepts two payload variants (untagged union):
         use `credentials_ref` to reference an existing secret,
         or `credentials` to supply inline credentials (the server
@@ -143,6 +150,8 @@ paths:
           $ref: "components/responses/Conflict.yaml"
         "422":
           $ref: "components/responses/UnprocessableEntity.yaml"
+        "500":
+          $ref: "components/responses/InternalServerError.yaml"
         "503":
           $ref: "components/responses/ServiceUnavailable.yaml"
 
@@ -241,6 +250,14 @@ paths:
         a single Kubernetes secret with dot-notation keys
         (e.g. `data_connection.name`, `data_connection.properties.host`).
         If the secret already exists it is overwritten.
+
+        When the server cannot write the secret, it returns
+        `cannot_create_secret` with the Kubernetes error in the message:
+        `409` when fields of the existing secret are managed by another
+        client, `422` when the secret name or keys are invalid or the tenant
+        namespace does not exist, `503` when the Kubernetes API is
+        unavailable, and `500` for other failures, such as missing RBAC for
+        the DCH service account.
       tags: [connections]
       responses:
         "204":
@@ -253,6 +270,14 @@ paths:
           $ref: "components/responses/Forbidden.yaml"
         "404":
           $ref: "components/responses/NotFound.yaml"
+        "409":
+          $ref: "components/responses/Conflict.yaml"
+        "422":
+          $ref: "components/responses/UnprocessableEntity.yaml"
+        "500":
+          $ref: "components/responses/InternalServerError.yaml"
+        "503":
+          $ref: "components/responses/ServiceUnavailable.yaml"
 
   /connections/{id}/readiness:
     parameters:
@@ -301,7 +326,10 @@ paths:
         The `path` query parameter is connector-specific (for example, an
         object key or a relative URL path). Only connectors that support
         binary reads will return data; unsupported connectors respond
-        with `501`.
+        with `501`. Binary downloads are subject to a configurable size
+        limit; downloads exceeding it are rejected with `413` before any
+        bytes are transferred when the size is known, or cut off once the
+        limit is reached when it is not.
       tags: [connections]
       parameters:
         - name: path
@@ -334,6 +362,8 @@ paths:
           $ref: "components/responses/Forbidden.yaml"
         "404":
           $ref: "components/responses/NotFound.yaml"
+        "413":
+          $ref: "components/responses/PayloadTooLarge.yaml"
         "501":
           $ref: "components/responses/NotImplemented.yaml"
         "503":
@@ -346,6 +376,8 @@ paths:
       description: >
         Tests the provided credentials by attempting to connect to
         the data source without creating any resources. You can use `/test/credentials` to test the credentials first. Once the test is successful, you can use `/connections` to create a connection.
+        Returns `502` with `connection_check_failed` when the data source
+        cannot be reached or rejects the credentials.
       tags: [test]
       requestBody:
         required: true
@@ -364,6 +396,8 @@ paths:
           $ref: "components/responses/Forbidden.yaml"
         "422":
           $ref: "components/responses/UnprocessableEntity.yaml"
+        "502":
+          $ref: "components/responses/BadGateway.yaml"
 
   /connection-types:
     get:

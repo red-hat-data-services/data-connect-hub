@@ -2,6 +2,8 @@
 name = "kube-utils"
 version = "0.1.0"
 edition = "2024"
+license.workspace = true
+publish = false
 
 [lints]
 workspace = true
@@ -12,6 +14,8 @@ commons = { workspace = true }
 kube = { workspace = true }
 k8s-openapi = { workspace = true }
 moka = { workspace = true, features = ["future"] }
+ossl = { workspace = true }
+rustls-ossl = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }

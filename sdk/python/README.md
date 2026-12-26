@@ -24,7 +24,7 @@ pip install data-connect-hub
 pip install "data-connect-hub[flight]"
 ```
 
-The default installation includes REST support and installs `httpx` and `pydantic`. Install the `[flight]` extra when you need Flight SQL tabular queries (`read`, `read_pandas`, `read_batches`, `get_tables`). REST-only workflows — connection management, credential testing, readiness checks, and binary downloads — work with the default install. The `flight` extra also installs the Flight SQL driver, PyArrow, and pandas.
+The default installation includes REST support and installs `httpx` and `pydantic`. Install the `[flight]` extra when you need Flight SQL tabular queries (`read`, `read_pandas`, `read_batches`, `get_tables`). REST-only workflows — connection management, credential testing, readiness checks, and binary downloads — work with the default install. The `flight` extra also installs PyArrow, whose `pyarrow.flight` module carries the Flight SQL traffic, and pandas. If your TLS must use FIPS-validated cryptography, see [FIPS environments](#fips-environments): Flight SQL then needs pyarrow from the Red Hat AI Python index, not PyPI.
 
 ## Getting Started
 
@@ -63,7 +63,8 @@ The SDK derives HTTPS and gRPC+TLS URLs from `endpoint`. A scheme is not require
 | `max_retries` | `int` | `3` | Retry attempts for transient REST failures; `0` disables retries |
 | `backoff_base` | `float` | `0.5` | Initial retry backoff in seconds |
 | `backoff_max` | `float` | `30.0` | Maximum retry backoff in seconds |
-| `flight_timeout` | `float \| None` | `None` | Timeout for Flight SQL RPC calls |
+| `flight_timeout` | `float \| None` | `None` | Deadline in seconds for each Flight SQL RPC; for queries it covers the whole result stream |
+| `require_fips` | `bool \| None` | `None` | Fail unless TLS uses the host's FIPS-validated OpenSSL; `None` reads `DCH_REQUIRE_FIPS`. See [FIPS environments](#fips-environments) |
 
 ### Authentication and TLS
 
@@ -79,6 +80,20 @@ client = DataConnectClient(
 ```
 
 Use `insecure=True` only for development environments where certificate verification is intentionally disabled.
+
+### FIPS environments
+
+The SDK implements no cryptography. Its REST and Flight SQL TLS connections use the OpenSSL of the Python environment it's installed into, so whether they use FIPS-validated cryptography depends on that environment:
+
+- **REST** uses `httpx` and Python's `ssl` module, which on RHEL-based images links the system OpenSSL.
+- **Flight SQL** uses `pyarrow.flight`. Only pyarrow from the Red Hat AI Python index links the system OpenSSL. PyPI's pyarrow carries its own OpenSSL and never uses the host's FIPS provider.
+
+With SDK 0.3.0 or later on a FIPS-enabled cluster:
+
+- **REST only** works in any environment with a RHEL-based Python 3.11 or later, such as a UBI Python pod, installed from PyPI.
+- **REST and Flight SQL** need **Python 3.12** in an RHOAI workbench or AIPCC image, with the dependencies installed from the Red Hat AI Python index, which publishes pyarrow only for Python 3.12.
+
+`fips_status()` reports whether the current environment meets these conditions, and `require_fips=True` makes the client fail when it doesn't. See the [FIPS dev guide](https://github.com/opendatahub-io/data-connect-hub/blob/main/sdk/docs/dev-guide/fips.md) for details, and the user guides for [REST](https://github.com/opendatahub-io/data-connect-hub/blob/main/sdk/docs/user-guide/fips-rest-only.md) and [REST and Flight SQL](https://github.com/opendatahub-io/data-connect-hub/blob/main/sdk/docs/user-guide/fips-rest-flight.md) for step-by-step examples.
 
 ### Configure a Data Source
 
@@ -120,8 +135,8 @@ Connection types describe a category of data source (e.g. PostgreSQL). They defi
 ```python
 client.list_connection_types() -> list[ConnectionType]
 client.get_connection_type(type_id) -> ConnectionType
-client.create_connection_type(name=..., provider=..., description=..., credentials_fields=...) -> ConnectionType
-client.update_connection_type(type_id, name=..., provider=..., description=..., credentials_fields=...) -> ConnectionType
+client.create_connection_type(name=..., provider=..., description=..., credentials_fields=..., tags=...) -> ConnectionType
+client.update_connection_type(type_id, name=..., provider=..., description=..., credentials_fields=..., tags=...) -> ConnectionType
 client.delete_connection_type(type_id) -> None
 ```
 
@@ -140,12 +155,13 @@ connection_type = client.create_connection_type(
             label="Connection URI",
             required=True,
             type="string",
+            sensitive=True,
         )
     ],
 )
 ```
 
-Pass `description=None` to remove an existing description. Omitting `description` leaves it unchanged.
+Pass `description=None` or `tags=None` to remove the existing value. Omitting a field leaves it unchanged.
 
 #### `ConnectionType`
 
@@ -159,6 +175,7 @@ Pass `description=None` to remove an existing description. Omitting `description
 | `created_at` | `datetime \| None` | Creation timestamp |
 | `updated_at` | `datetime \| None` | Last update timestamp |
 | `credentials_fields` | `list[CredentialField]` | Credential fields required to connect |
+| `tags` | `list[str] \| None` | Arbitrary labels for categorisation |
 | `status` | `ConnectionTypeStatus` | Transports the provider supports |
 
 Pass `id` as the `type_id` argument to `get_connection_type`, `update_connection_type`, and `delete_connection_type` — and as `connection_type_id` to `create_connection`.
@@ -184,17 +201,19 @@ Describes a single input field in the connection credential form.
 | `type` | `str` | Rendering hint for the form (see below) |
 | `enum_values` | `list[EnumValue] \| None` | Allowed values when `type` is `"enum"` |
 | `default_value` | `str \| None` | Optional default value |
+| `sensitive` | `bool` | Whether the value is sensitive (e.g. password, token) and should be masked in the UI. Defaults to `False` |
+| `multiple` | `bool` | Whether more than one of `enum_values` may be selected; only meaningful when `type` is `"enum"`. Defaults to `False` |
 
-`EnumValue` has two fields: `value` (the stored string) and `label` (the display string).
+`EnumValue` has two fields: `value` (the stored string) and `label` (the display string). An enum selection is stored in the credentials as a JSON array string, for both single and multiple selection (e.g. `'["Pull"]'`, `'["Push","Pull"]'`), matching the ODH Dashboard format.
 
 **`type` values:**
 
 | Value | Meaning |
 |---|---|
 | `"string"` | Free-text single-line input |
-| `"enum"` | One of `enum_values` |
+| `"enum"` | One of `enum_values`, or several when `multiple=True` |
 
-`type` is a client-side rendering hint for credential forms — the server stores it but does not validate or use it when connecting. Backend behavior is determined by the connection type's `provider` field (e.g. `"postgres"`, `"s3"`), not by `CredentialField.type`. The server's credential check is only that every field with `required=True` is present in the submitted secret. Every [built-in connection type](https://github.com/opendatahub-io/data-connect-hub/tree/main/config/connection-types) uses `"string"` for `type`; your own may use any other value (e.g. `"password"` to hint that input should be masked), and clients that do not recognize it should treat it as `"string"`. The authoritative definition is the `Field` schema in the [REST API reference](https://opendatahub-io.github.io/data-connect-hub/).
+`type` is a client-side rendering hint for credential forms — the server stores it but does not validate or use it when connecting. Backend behavior is determined by the connection type's `provider` field (e.g. `"postgres"`, `"s3"`), not by `CredentialField.type`. The server's credential check is only that every field with `required=True` is present in the submitted secret. Every [built-in connection type](https://github.com/opendatahub-io/data-connect-hub/tree/main/config/connection-types) uses `"string"` for `type`; your own may use any other value, and clients that do not recognize it should treat it as `"string"`. To mask a value in the UI, set `sensitive=True` instead of relying on `type`. The authoritative definition is the `Field` schema in the [REST API reference](https://opendatahub-io.github.io/data-connect-hub/).
 
 ### Connection Management (REST)
 
@@ -203,9 +222,9 @@ A connection pairs a connection type with the actual credentials (stored in a Ku
 ```python
 client.list_connections() -> list[DataConnection]
 client.get_connection(connection_id) -> DataConnection
-client.create_connection(name=..., connection_type_id=..., data_format=..., credentials_ref=..., properties=...) -> DataConnection
-client.create_connection(name=..., connection_type_id=..., data_format=..., credentials=..., properties=...) -> DataConnection
-client.update_connection(connection_id, name=..., connection_type_id=..., data_format=..., credentials_ref=..., properties=...) -> DataConnection
+client.create_connection(name=..., connection_type_id=..., data_format=..., credentials_ref=..., properties=..., description=...) -> DataConnection
+client.create_connection(name=..., connection_type_id=..., data_format=..., credentials=..., properties=..., description=...) -> DataConnection
+client.update_connection(connection_id, name=..., connection_type_id=..., data_format=..., credentials_ref=..., properties=..., description=...) -> DataConnection
 client.delete_connection(connection_id) -> None
 client.check_connection_readiness(connection_id) -> None
 client.test_credentials(connection_type_id, credentials) -> None
@@ -219,6 +238,7 @@ client.download_binary(connection_id, path) -> Generator[bytes, None, None]
 |---|---|---|
 | `id` | `str` | Unique identifier |
 | `name` | `str` | Display name |
+| `description` | `str \| None` | Optional free-form description; pass `description=None` to `update_connection` to clear it |
 | `data_connection_type_id` | `str` | `id` of the associated `ConnectionType` |
 | `format` | `"tabular" \| "binary"` | Data format of the source (see below) |
 | `tenant_id` | `str` | Owning namespace |
@@ -318,7 +338,7 @@ client.get_tables(connection_id) -> pyarrow.Table         # table metadata
 client.server_info() -> dict                              # server metadata
 ```
 
-`read_batches` returns a generator that streams results instead of buffering the full result set in memory. The underlying cursor and connection are closed automatically when the generator is exhausted or garbage-collected:
+`read_batches` returns a generator that streams results instead of buffering the full result set in memory. The underlying Flight stream and connection are closed automatically when the generator is exhausted, closed or garbage-collected:
 
 ```python
 for batch in client.read_batches("SELECT * FROM prompts", "conn-uuid"):
@@ -327,7 +347,9 @@ for batch in client.read_batches("SELECT * FROM prompts", "conn-uuid"):
 
 A server-side failure surfaced mid-stream raises `DCHQueryError`. Automatic token refresh applies when the stream is opened; an authentication failure that occurs after the stream is open is not retried.
 
-These require the `flight` extra. On a REST-only install the client still imports and all REST calls work; the first Flight call raises `DCHConfigError` telling you to install `data-connect-hub[flight]`.
+`server_info()` returns the server's `vendor_name`, `vendor_version` and `vendor_arrow_version`, the client's `driver_name`, `driver_version` (the SDK version) and `driver_arrow_version` (the pyarrow version), and the `supported_connectors` of the Flight service.
+
+These require the `flight` extra. On a REST-only install the client still imports and all REST calls work; the first Flight call raises `DCHConfigError` telling you to install `data-connect-hub[flight]`. If pyarrow is installed but fails to load, for example Red Hat pyarrow outside an RHOAI or AIPCC image, the error gives the cause instead.
 
 ## Error Handling
 
@@ -346,9 +368,9 @@ except DCHError as exc:  # connection, timeout, auth, schema drift, ...
 
 | Exception | Raised when |
 |---|---|
-| `DCHConfigError` | Invalid client configuration or argument (e.g. a blank id) |
+| `DCHConfigError` | Invalid client configuration or argument (e.g. a blank id), a missing or unloadable pyarrow, or a failed `require_fips` check |
 | `DCHConnectionError` | The server was unreachable or the transport failed |
-| `DCHTimeoutError` | The request exceeded `rest_timeout` |
+| `DCHTimeoutError` | The request exceeded `rest_timeout` or `flight_timeout` |
 | `DCHAuthenticationError` / `DCHForbiddenError` | HTTP 401 / 403 |
 | `DCHNotFoundError` | HTTP 404 |
 | `DCHValidationError` | HTTP 400 / 422 |
@@ -357,6 +379,16 @@ except DCHError as exc:  # connection, timeout, auth, schema drift, ...
 | `DCHQueryError` | A Flight SQL query failed |
 
 Transient failures — HTTP 429/502/503/504, timeouts, and network or protocol errors — are retried automatically with exponential backoff on idempotent methods. Binary response-body failures are not retried after streaming starts, because restarting could duplicate data. See `max_retries`, `backoff_base`, and `backoff_max`.
+
+## Upgrading from 0.2.x
+
+0.3.0 replaces the ADBC Flight SQL driver with `pyarrow.flight`, so Flight TLS can use the host's FIPS-validated OpenSSL:
+
+- The `flight` extra no longer installs `adbc-driver-flightsql`, `adbc-driver-manager` or `protobuf`. Upgrading leaves them installed; remove them with `pip uninstall adbc-driver-flightsql adbc-driver-manager` if nothing else needs them.
+- `server_info()` returns the keys listed in [Tabular Data Queries](#tabular-data-queries-flight-sql). `driver_name` now names this SDK, and `driver_adbc_version` and the other ADBC-specific keys are gone.
+- `flight_timeout` is a deadline for each Flight RPC, and for queries it covers the whole result stream. An exceeded deadline raises `DCHTimeoutError` instead of `DCHQueryError` or `DCHConnectionError`.
+- A pyarrow that's installed but fails to load raises `DCHConfigError` with the cause, instead of asking you to install the `flight` extra.
+- New: `fips_status()`, `require_fips` and `DCHFipsWarning`; see the [FIPS dev guide](https://github.com/opendatahub-io/data-connect-hub/blob/main/sdk/docs/dev-guide/fips.md).
 
 ## Contributing
 

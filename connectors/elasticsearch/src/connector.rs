@@ -2,17 +2,16 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use arrow::array::{
-    ArrayRef, BooleanArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, StringArray,
-    TimestampMillisecondArray,
-};
-use arrow::datatypes::{DataType as ArrowDataType, Schema, TimeUnit};
+use arrow::array::ArrayRef;
+use arrow::datatypes::{DataType as ArrowDataType, Schema};
 use arrow::record_batch::RecordBatch;
+use commons::api::arrow_convert::json_values_to_array;
 use commons::api::connections::DataConnectionResource;
 use commons::api::connector::CredentialsResolver;
 use commons::api::connector::{DataReader, FlightConnector, Query, QueryOptions, QueryOutput};
 use commons::api::errors::ConnectorError;
 use commons::utils::config::ConnectorConfig;
+use commons::utils::http::parse_http_or_https_uri;
 use moka::future::Cache;
 
 use crate::query::EsRequestInput;
@@ -90,8 +89,8 @@ impl ElasticsearchConnector {
 fn build_client(credentials: &HashMap<String, String>, config: ConnectorConfig) -> Result<EsClient, ConnectorError> {
     let base_url = credentials
         .get(KEY_URI)
-        .cloned()
         .ok_or_else(|| ConnectorError::ConnectionError(format!("'{KEY_URI}' credential is required")))?;
+    let base_url = parse_http_or_https_uri(base_url, KEY_URI)?.to_string();
 
     let mut builder = reqwest::Client::builder()
         .connect_timeout(config.connection_timeout())
@@ -99,9 +98,7 @@ fn build_client(credentials: &HashMap<String, String>, config: ConnectorConfig) 
         .timeout(config.request_timeout());
 
     if let Some(ca_pem) = credentials.get(KEY_CA_CERT) {
-        let cert = reqwest::tls::Certificate::from_pem(ca_pem.as_bytes())
-            .map_err(|e| ConnectorError::ConnectionError(format!("Invalid CA certificate: {e}")))?;
-        builder = builder.add_root_certificate(cert);
+        builder = commons::utils::tls::add_root_certificates(builder, ca_pem)?;
     }
 
     let http = builder
@@ -152,7 +149,7 @@ impl FlightConnector for ElasticsearchConnector {
             .clients
             .try_get_with(cache_key, async {
                 let credentials = credentials_resolver.resolve(data_connection).await?;
-                build_client(&credentials, self.config)
+                build_client(&credentials, self.config.clone())
             })
             .await
             .map_err(|e| Arc::try_unwrap(e).unwrap_or_else(|arc| (*arc).clone()))?;
@@ -235,7 +232,7 @@ impl DataReader for ElasticsearchReader {
                 .to_string();
 
             let mut search_after: Option<serde_json::Value> = None;
-            let mut pit_id_current = pit_id;
+            let mut pit = PitGuard { client: client.clone(), id: Some(pit_id) };
             let mut total_fetched: u64 = 0;
             let mut loop_error: Option<ConnectorError> = None;
 
@@ -250,7 +247,7 @@ impl DataReader for ElasticsearchReader {
                     None => batch_size,
                 };
 
-                let body = request.build_pit_search_body(&pit_id_current, page_size, search_after.as_ref());
+                let body = request.build_pit_search_body(pit.id(), page_size, search_after.as_ref());
 
                 let response_json = match fetch_search_page(&client, body).await {
                     Ok(v) => v,
@@ -258,7 +255,7 @@ impl DataReader for ElasticsearchReader {
                 };
 
                 if let Some(new_pit_id) = response_json.get("pit_id").and_then(|v| v.as_str()) {
-                    pit_id_current = new_pit_id.to_string();
+                    pit.id = Some(new_pit_id.to_string());
                 }
 
                 let hits = response_json
@@ -290,7 +287,7 @@ impl DataReader for ElasticsearchReader {
                 }
             }
 
-            close_pit(&client, &pit_id_current).await;
+            pit.close().await;
 
             if let Some(e) = loop_error {
                 Err(e)?;
@@ -345,15 +342,97 @@ async fn fetch_search_page(client: &EsClient, body: serde_json::Value) -> Result
     Ok(json)
 }
 
+// try_stream! runs no cleanup when its consumer drops it mid-stream, e.g. on
+// a Flight idle timeout. Without this, the PIT stays open until keep_alive.
+struct PitGuard {
+    client: EsClient,
+    id: Option<String>,
+}
+
+impl PitGuard {
+    fn id(&self) -> &str {
+        self.id.as_deref().unwrap_or_default()
+    }
+
+    async fn close(mut self) {
+        // Clear the id only after the DELETE completes, so a cancellation
+        // mid-request still lets Drop close the PIT.
+        if let Some(id) = self.id.clone() {
+            close_pit(&self.client, &id).await;
+            self.id = None;
+        }
+    }
+}
+
+impl Drop for PitGuard {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let client = self.client.clone();
+            runtime.spawn(async move { close_pit(&client, &id).await });
+        }
+    }
+}
+
+const PIT_CLOSE_ATTEMPTS: u32 = 3;
+
 async fn close_pit(client: &EsClient, pit_id: &str) {
-    if let Err(e) = client
+    let mut attempt = 1;
+    loop {
+        match try_close_pit(client, pit_id).await {
+            Ok(()) => return,
+            Err(PitCloseError::Retryable(e)) if attempt < PIT_CLOSE_ATTEMPTS => {
+                tracing::warn!(attempt, "Failed to close PIT, retrying: {e}");
+                tokio::time::sleep(Duration::from_millis(200 * u64::from(attempt))).await;
+                attempt += 1;
+            },
+            Err(PitCloseError::Retryable(e) | PitCloseError::Permanent(e)) => {
+                tracing::error!("Failed to close PIT: {e}");
+                return;
+            },
+        }
+    }
+}
+
+enum PitCloseError {
+    Retryable(String),
+    Permanent(String),
+}
+
+async fn try_close_pit(client: &EsClient, pit_id: &str) -> Result<(), PitCloseError> {
+    let response = client
         .delete("/_pit")
         .json(&serde_json::json!({ "id": pit_id }))
         .send()
         .await
-    {
-        tracing::error!("Failed to close PIT: {e}");
+        .map_err(|e| PitCloseError::Retryable(e.to_string()))?;
+    let status = response.status();
+    // 404: the PIT already expired or was closed, so nothing is left to free.
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Ok(());
     }
+    let body = response.text().await;
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+        return Err(PitCloseError::Retryable(format!(
+            "HTTP {status}: {}",
+            body.unwrap_or_default()
+        )));
+    }
+    if !status.is_success() {
+        return Err(PitCloseError::Permanent(format!(
+            "HTTP {status}: {}",
+            body.unwrap_or_default()
+        )));
+    }
+    let body = body.map_err(|e| PitCloseError::Retryable(format!("failed to read the response: {e}")))?;
+    let succeeded = serde_json::from_str::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|json| json.get("succeeded").and_then(serde_json::Value::as_bool));
+    if succeeded != Some(true) {
+        return Err(PitCloseError::Retryable(format!("close not confirmed: {body}")));
+    }
+    Ok(())
 }
 
 fn hits_to_record_batch(schema: &Arc<Schema>, hits: &[serde_json::Value]) -> Result<RecordBatch, ConnectorError> {
@@ -379,7 +458,7 @@ fn extract_column_from_hits(
         })
         .collect();
 
-    json_values_to_array(data_type, &values)
+    json_values_to_array(field_path, data_type, &values)
 }
 
 fn resolve_path<'a>(value: &'a serde_json::Value, path: &str) -> Option<&'a serde_json::Value> {
@@ -390,93 +469,12 @@ fn resolve_path<'a>(value: &'a serde_json::Value, path: &str) -> Option<&'a serd
     Some(current)
 }
 
-fn json_values_to_array(
-    data_type: &ArrowDataType,
-    values: &[Option<&serde_json::Value>],
-) -> Result<ArrayRef, ConnectorError> {
-    match data_type {
-        ArrowDataType::Boolean => {
-            let arr: BooleanArray = values.iter().map(|v| v.and_then(|v| v.as_bool())).collect();
-            Ok(Arc::new(arr))
-        },
-        ArrowDataType::Int8 => {
-            let arr: Int8Array = values
-                .iter()
-                .map(|v| v.and_then(|v| v.as_i64()).map(|n| n as i8))
-                .collect();
-            Ok(Arc::new(arr))
-        },
-        ArrowDataType::Int16 => {
-            let arr: Int16Array = values
-                .iter()
-                .map(|v| v.and_then(|v| v.as_i64()).map(|n| n as i16))
-                .collect();
-            Ok(Arc::new(arr))
-        },
-        ArrowDataType::Int32 => {
-            let arr: Int32Array = values
-                .iter()
-                .map(|v| v.and_then(|v| v.as_i64()).map(|n| n as i32))
-                .collect();
-            Ok(Arc::new(arr))
-        },
-        ArrowDataType::Int64 => {
-            let arr: Int64Array = values.iter().map(|v| v.and_then(|v| v.as_i64())).collect();
-            Ok(Arc::new(arr))
-        },
-        ArrowDataType::Float32 => {
-            let arr: Float32Array = values
-                .iter()
-                .map(|v| v.and_then(|v| v.as_f64()).map(|n| n as f32))
-                .collect();
-            Ok(Arc::new(arr))
-        },
-        ArrowDataType::Float64 => {
-            let arr: Float64Array = values.iter().map(|v| v.and_then(|v| v.as_f64())).collect();
-            Ok(Arc::new(arr))
-        },
-        ArrowDataType::Timestamp(TimeUnit::Millisecond, _) => {
-            let arr: TimestampMillisecondArray = values
-                .iter()
-                .map(|v| {
-                    v.and_then(|v| {
-                        v.as_i64().or_else(|| {
-                            v.as_str().and_then(|s| {
-                                chrono::DateTime::parse_from_rfc3339(s)
-                                    .ok()
-                                    .map(|dt| dt.timestamp_millis())
-                                    .or_else(|| {
-                                        chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f")
-                                            .ok()
-                                            .map(|dt| dt.and_utc().timestamp_millis())
-                                    })
-                            })
-                        })
-                    })
-                })
-                .collect();
-            Ok(Arc::new(arr.with_timezone("UTC")))
-        },
-        _ => {
-            let arr: StringArray = values
-                .iter()
-                .map(|v| {
-                    v.map(|v| match v {
-                        serde_json::Value::String(s) => s.clone(),
-                        other => other.to_string(),
-                    })
-                })
-                .collect();
-            Ok(Arc::new(arr))
-        },
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow::array::Array;
-    use arrow::datatypes::Field;
+    use arrow::array::{Array, Int64Array, StringArray, TimestampMillisecondArray};
+    use arrow::datatypes::{Field, TimeUnit};
+    use futures::StreamExt;
 
     #[test]
     fn test_connector_provider() {
@@ -487,6 +485,278 @@ mod tests {
             ConnectorConfig::default(),
         );
         assert_eq!(connector.provider(), "elasticsearch");
+    }
+
+    async fn spawn_pit_stub() -> (String, tokio::sync::mpsc::UnboundedReceiver<String>) {
+        spawn_stub(|request| {
+            let body = match request {
+                "POST /DCH/_PIT?KEEP_ALIVE=5M" => serde_json::json!({"id": "pit-1"}),
+                "POST /_SEARCH" => serde_json::json!({"hits": {"hits": [
+                    {"_source": {"name": "a"}, "sort": [1]},
+                    {"_source": {"name": "b"}, "sort": [2]}
+                ]}}),
+                _ => serde_json::json!({}),
+            };
+            (200, body.to_string())
+        })
+        .await
+    }
+
+    async fn spawn_stub(
+        respond: impl Fn(&str) -> (u16, String) + Send + Sync + 'static,
+    ) -> (String, tokio::sync::mpsc::UnboundedReceiver<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let respond = Arc::new(respond);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (requests, received) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((mut tcp, _)) = listener.accept().await {
+                let requests = requests.clone();
+                let respond = Arc::clone(&respond);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let header_end = loop {
+                        let n = tcp.read(&mut chunk).await.unwrap();
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..header_end]).to_ascii_lowercase();
+                    let body_len: usize = head
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .map_or(0, |value| value.trim().parse().unwrap());
+                    while buf.len() < header_end + body_len {
+                        let n = tcp.read(&mut chunk).await.unwrap();
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    let request = head.lines().next().unwrap().rsplit_once(' ').unwrap().0.to_uppercase();
+                    let (status, body) = respond(&request);
+                    requests.send(request).unwrap();
+                    let response = format!(
+                        "HTTP/1.1 {status} STUB\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    tcp.write_all(response.as_bytes()).await.unwrap();
+                });
+            }
+        });
+        (format!("http://{addr}"), received)
+    }
+
+    #[tokio::test]
+    async fn dropping_a_tabular_stream_mid_read_closes_its_pit() {
+        let (uri, mut requests) = spawn_pit_stub().await;
+        let creds = HashMap::from([(KEY_URI.to_string(), uri)]);
+        let reader = ElasticsearchReader {
+            client: build_client(&creds, ConnectorConfig::default()).unwrap(),
+            default_index: None,
+        };
+        let schema = Arc::new(Schema::new(vec![Field::new("name", ArrowDataType::Utf8, true)]));
+        let query = Arc::new(Query::new(
+            r#"{"index": "dch", "query": {"match_all": {}}}"#.to_string(),
+            schema,
+        ));
+        let mut stream = reader
+            .read_tabular(query, &QueryOptions { batch_size: 2 })
+            .await
+            .unwrap();
+
+        assert_eq!(stream.next().await.unwrap().unwrap().num_rows(), 2);
+        assert_eq!(requests.recv().await.unwrap(), "POST /DCH/_PIT?KEEP_ALIVE=5M");
+        assert_eq!(requests.recv().await.unwrap(), "POST /_SEARCH");
+        drop(stream);
+        let closed = tokio::time::timeout(Duration::from_secs(5), requests.recv()).await;
+        assert_eq!(closed.unwrap().unwrap(), "DELETE /_PIT");
+    }
+
+    #[tokio::test]
+    async fn cancelling_pit_close_mid_request_still_closes_the_pit() {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uri = format!("http://{}", listener.local_addr().unwrap());
+        let (requests, mut received) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((mut tcp, _)) = listener.accept().await {
+                let requests = requests.clone();
+                tokio::spawn(async move {
+                    let mut chunk = [0u8; 4096];
+                    let n = tcp.read(&mut chunk).await.unwrap();
+                    let head = String::from_utf8_lossy(&chunk[..n]).to_string();
+                    requests
+                        .send(head.split(' ').take(2).collect::<Vec<_>>().join(" "))
+                        .unwrap();
+                    std::future::pending::<()>().await;
+                });
+            }
+        });
+        let creds = HashMap::from([(KEY_URI.to_string(), uri)]);
+        let pit = PitGuard {
+            client: build_client(&creds, ConnectorConfig::default()).unwrap(),
+            id: Some("pit-1".to_string()),
+        };
+
+        tokio::select! {
+            () = pit.close() => panic!("the stub never answers the DELETE"),
+            first = received.recv() => assert_eq!(first.unwrap(), "DELETE /_pit"),
+        }
+        let retried = tokio::time::timeout(Duration::from_secs(5), received.recv()).await;
+        assert_eq!(retried.unwrap().unwrap(), "DELETE /_pit");
+    }
+
+    async fn close_pit_against(responses: Vec<(u16, &'static str)>) -> Vec<String> {
+        let responses = std::sync::Mutex::new(responses.into_iter());
+        let (uri, mut requests) = spawn_stub(move |_| {
+            let (status, body) = responses
+                .lock()
+                .unwrap()
+                .next()
+                .unwrap_or((200, r#"{"succeeded":true}"#));
+            (status, body.to_string())
+        })
+        .await;
+        let client = build_client(&HashMap::from([(KEY_URI.to_string(), uri)]), ConnectorConfig::default()).unwrap();
+        close_pit(&client, "pit-1").await;
+        drop(client);
+        let mut seen = Vec::new();
+        while let Ok(request) = requests.try_recv() {
+            seen.push(request);
+        }
+        seen
+    }
+
+    #[tokio::test]
+    async fn close_pit_retries_transient_failures() {
+        let seen = close_pit_against(vec![
+            (503, r#"{"error":"unavailable"}"#),
+            (429, r#"{"error":"too many requests"}"#),
+            (200, r#"{"succeeded":true,"num_freed":1}"#),
+        ])
+        .await;
+        assert_eq!(seen, ["DELETE /_PIT"; 3]);
+    }
+
+    #[tokio::test]
+    async fn close_pit_retries_when_not_all_contexts_are_freed() {
+        let seen = close_pit_against(vec![
+            (200, r#"{"succeeded":false,"num_freed":0}"#),
+            (200, r#"{"succeeded":true,"num_freed":1}"#),
+        ])
+        .await;
+        assert_eq!(seen, ["DELETE /_PIT"; 2]);
+    }
+
+    #[tokio::test]
+    async fn close_pit_retries_unconfirmed_success() {
+        let seen = close_pit_against(vec![
+            (200, "{}"),
+            (200, "not json"),
+            (200, r#"{"succeeded":true,"num_freed":1}"#),
+        ])
+        .await;
+        assert_eq!(seen, ["DELETE /_PIT"; 3]);
+    }
+
+    #[tokio::test]
+    async fn close_pit_retries_truncated_response() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uri = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for body in [r#"{"succ"#, r#"{"succeeded":true}"#] {
+                let (mut tcp, _) = listener.accept().await.unwrap();
+                let _ = tcp.read(&mut [0u8; 4096]).await.unwrap();
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: 18\r\nConnection: close\r\n\r\n{body}");
+                tcp.write_all(head.as_bytes()).await.unwrap();
+            }
+        });
+        let client = build_client(&HashMap::from([(KEY_URI.to_string(), uri)]), ConnectorConfig::default()).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), close_pit(&client, "pit-1"))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn close_pit_gives_up_after_bounded_attempts() {
+        let seen = close_pit_against(vec![(500, "{}"); 5]).await;
+        assert_eq!(seen.len(), PIT_CLOSE_ATTEMPTS as usize);
+    }
+
+    #[tokio::test]
+    async fn close_pit_does_not_retry_missing_or_rejected_pits() {
+        assert_eq!(
+            close_pit_against(vec![(404, r#"{"succeeded":true,"num_freed":0}"#)])
+                .await
+                .len(),
+            1
+        );
+        assert_eq!(close_pit_against(vec![(400, r#"{"error":"bad id"}"#)]).await.len(), 1);
+    }
+
+    #[test]
+    fn test_build_client_accepts_https_uri() {
+        let creds = HashMap::from([(
+            KEY_URI.to_string(),
+            "https://elasticsearch.example.com:9200".to_string(),
+        )]);
+        let client = build_client(&creds, ConnectorConfig::default()).unwrap();
+
+        assert_eq!(client.base_url, "https://elasticsearch.example.com:9200/");
+    }
+
+    #[test]
+    fn test_build_client_accepts_http_uri() {
+        let creds = HashMap::from([(KEY_URI.to_string(), "http://elasticsearch.example.com:9200".to_string())]);
+        let client = build_client(&creds, ConnectorConfig::default()).unwrap();
+
+        assert_eq!(client.base_url, "http://elasticsearch.example.com:9200/");
+    }
+
+    #[test]
+    fn test_build_client_rejects_uri_without_scheme() {
+        let creds = HashMap::from([(KEY_URI.to_string(), "elasticsearch.example.com:9200".to_string())]);
+        let error = build_client(&creds, ConnectorConfig::default())
+            .map(|_| ())
+            .unwrap_err();
+
+        assert!(error.message().contains("must use http:// or https://"), "{error}");
+    }
+
+    #[test]
+    fn test_build_client_rejects_malformed_uri() {
+        let creds = HashMap::from([(KEY_URI.to_string(), "https://".to_string())]);
+        let error = build_client(&creds, ConnectorConfig::default())
+            .map(|_| ())
+            .unwrap_err();
+
+        assert!(error.message().contains("Invalid 'URI' credential"), "{error}");
+    }
+
+    /// `CA_CERT` may be a PEM bundle (intermediate plus root, or service CA plus
+    /// ingress CA). The client must trust every certificate in it, not only the
+    /// first one.
+    #[tokio::test]
+    async fn test_build_client_trusts_every_ca_in_bundle() {
+        let server = test_support::spawn_https_server_issued_by_second_ca().await;
+        let creds = HashMap::from([
+            (KEY_URI.to_string(), server.url.clone()),
+            (KEY_CA_CERT.to_string(), server.ca_bundle_pem),
+        ]);
+        let client = build_client(&creds, ConnectorConfig::default()).unwrap();
+
+        let response = client
+            .get("/")
+            .send()
+            .await
+            .expect("server issued by the second CA in CA_CERT must be trusted");
+        assert!(response.status().is_success(), "status: {}", response.status());
     }
 
     #[test]
@@ -510,77 +780,42 @@ mod tests {
     }
 
     #[test]
-    fn test_json_values_to_array_boolean() {
-        let v_true = serde_json::json!(true);
-        let v_false = serde_json::json!(false);
-        let vals = vec![Some(&v_true), None, Some(&v_false)];
-        let arr = json_values_to_array(&ArrowDataType::Boolean, &vals).unwrap();
-        let bool_arr = arr.as_any().downcast_ref::<BooleanArray>().unwrap();
-        assert_eq!(bool_arr.len(), 3);
-        assert!(bool_arr.value(0));
-        assert!(bool_arr.is_null(1));
-        assert!(!bool_arr.value(2));
-    }
-
-    #[test]
-    fn test_json_values_to_array_int64() {
-        let v1 = serde_json::json!(42);
-        let v2 = serde_json::json!(99);
-        let vals = vec![Some(&v1), Some(&v2), None];
-        let arr = json_values_to_array(&ArrowDataType::Int64, &vals).unwrap();
-        let int_arr = arr.as_any().downcast_ref::<Int64Array>().unwrap();
-        assert_eq!(int_arr.value(0), 42);
-        assert_eq!(int_arr.value(1), 99);
-        assert!(int_arr.is_null(2));
-    }
-
-    #[test]
-    fn test_json_values_to_array_float64() {
-        let v = serde_json::json!(1.23);
-        let vals = vec![Some(&v), None];
-        let arr = json_values_to_array(&ArrowDataType::Float64, &vals).unwrap();
-        let f_arr = arr.as_any().downcast_ref::<Float64Array>().unwrap();
-        assert!((f_arr.value(0) - 1.23).abs() < f64::EPSILON);
-        assert!(f_arr.is_null(1));
-    }
-
-    #[test]
-    fn test_json_values_to_array_utf8_fallback() {
-        let v_str = serde_json::json!("hello");
-        let v_obj = serde_json::json!({"nested": true});
-        let vals = vec![Some(&v_str), Some(&v_obj), None];
-        let arr = json_values_to_array(&ArrowDataType::Utf8, &vals).unwrap();
-        let str_arr = arr.as_any().downcast_ref::<StringArray>().unwrap();
-        assert_eq!(str_arr.value(0), "hello");
-        assert_eq!(str_arr.value(1), r#"{"nested":true}"#);
-        assert!(str_arr.is_null(2));
-    }
-
-    #[test]
-    fn test_json_values_to_array_timestamp_epoch() {
-        let v = serde_json::json!(1700000000000_i64);
-        let vals = vec![Some(&v), None];
-        let arr = json_values_to_array(
-            &ArrowDataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into())),
-            &vals,
-        )
-        .unwrap();
-        let ts_arr = arr.as_any().downcast_ref::<TimestampMillisecondArray>().unwrap();
+    fn test_hits_to_record_batch_timestamp() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "created_at",
+            ArrowDataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into())),
+            true,
+        )]));
+        let hits = vec![
+            serde_json::json!({"_source": {"created_at": 1700000000000_i64}}),
+            serde_json::json!({"_source": {"created_at": "2023-11-14T22:13:20.000Z"}}),
+            serde_json::json!({"_source": {}}),
+        ];
+        let batch = hits_to_record_batch(&schema, &hits).unwrap();
+        let ts_arr = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<TimestampMillisecondArray>()
+            .unwrap();
         assert_eq!(ts_arr.value(0), 1700000000000);
-        assert!(ts_arr.is_null(1));
+        assert_eq!(ts_arr.value(1), 1700000000000);
+        assert!(ts_arr.is_null(2));
     }
 
     #[test]
-    fn test_json_values_to_array_timestamp_iso() {
-        let v = serde_json::json!("2023-11-14T22:13:20.000Z");
-        let vals = vec![Some(&v)];
-        let arr = json_values_to_array(
-            &ArrowDataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into())),
-            &vals,
-        )
-        .unwrap();
-        let ts_arr = arr.as_any().downcast_ref::<TimestampMillisecondArray>().unwrap();
-        assert_eq!(ts_arr.value(0), 1700000000000);
+    fn test_hits_to_record_batch_timestamp_invalid() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "created_at",
+            ArrowDataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into())),
+            true,
+        )]));
+        let hits = vec![serde_json::json!({"_source": {"created_at": "not-a-date"}})];
+        let err = hits_to_record_batch(&schema, &hits).unwrap_err();
+        assert!(
+            matches!(err, ConnectorError::SQLError(_)),
+            "should be SQLError: {}",
+            err
+        );
     }
 
     #[test]
@@ -631,5 +866,15 @@ mod tests {
 
         let missing_arr = batch.column(1).as_any().downcast_ref::<StringArray>().unwrap();
         assert!(missing_arr.is_null(0));
+    }
+
+    #[test]
+    fn test_hits_to_record_batch_int8_overflow_propagates() {
+        let schema = Arc::new(Schema::new(vec![Field::new("score", ArrowDataType::Int8, true)]));
+        let hits = vec![serde_json::json!({"_source": {"score": 300}})];
+        let err = hits_to_record_batch(&schema, &hits).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("score"), "should name the field: {msg}");
+        assert!(msg.contains("300"), "should include the value: {msg}");
     }
 }
