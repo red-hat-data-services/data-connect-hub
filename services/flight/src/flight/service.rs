@@ -1,8 +1,10 @@
 use crate::flight::QueryContext;
+use crate::flight::audit::{AuditContext, PendingAudit, bounded_query, do_get_operation};
 use crate::flight::errors::{map_connector_error, map_meta_store_error};
 use crate::flight::metrics;
 use crate::flight::registry::ConnectorsRegistry;
 use crate::flight::trace::TracedStream;
+use commons::utils::audit::AuditConfig;
 
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow_flight::{
@@ -17,8 +19,7 @@ use arrow_flight::{
 };
 use commons::api::connection_types::DataConnectionTypeResource;
 use commons::api::connections::{CredentialsRef, DataConnectionResource};
-use commons::api::connector::BinaryQuery;
-use commons::api::connector::{CredentialsResolver, FlightConnector, QueryOptions};
+use commons::api::connector::{BinaryQuery, CredentialsResolver, FlightConnector, OutputStream, QueryOptions};
 use commons::api::errors::ConnectorError;
 use commons::api::storage::MetaStoreReader;
 use commons::api::storage::{MetaStore, SecretStore};
@@ -27,7 +28,7 @@ use prost::Message;
 use prost::bytes::Bytes;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tonic::{Request, Response, Status};
 use tracing::{debug, info};
 
@@ -63,12 +64,22 @@ fn grpc_status_label(status: &Status) -> &'static str {
     }
 }
 
+enum ConnectorOutput {
+    Statement(Arc<Schema>, OutputStream),
+    Binary(OutputStream),
+}
+
+fn binary_schema() -> Arc<Schema> {
+    Arc::new(Schema::new(vec![Field::new("data", DataType::Binary, false)]))
+}
+
 pub struct DataIngestionService {
     pub(crate) connectors_registry: Arc<ConnectorsRegistry>,
     meta_store: Arc<dyn MetaStoreReader + Send + Sync>,
     secret_store: Arc<dyn SecretStore + Send + Sync>,
     sql_info: arrow_flight::sql::metadata::SqlInfoData,
     query_options: QueryOptions,
+    pub(crate) audit: AuditConfig,
 }
 
 impl DataIngestionService {
@@ -92,7 +103,23 @@ impl DataIngestionService {
             secret_store,
             sql_info: builder.build().expect("valid sql info"),
             query_options,
+            audit: AuditConfig::default(),
         }
+    }
+
+    /// with_audit applies the process-level audit logging configuration.
+    pub fn with_audit(mut self, audit: AuditConfig) -> Self {
+        self.audit = audit;
+        self
+    }
+
+    pub(crate) fn audit_config(&self) -> AuditConfig {
+        self.audit
+    }
+
+    fn pending_do_get_audit(&self, operation: &'static str, context: AuditContext, started: Instant) -> PendingAudit {
+        let (resource, action) = do_get_operation(operation);
+        PendingAudit::new(self.audit, context, resource, action, started)
     }
 
     fn query_to_string(query: &CommandGetSqlInfo) -> Vec<String> {
@@ -187,6 +214,8 @@ impl DataIngestionService {
     fn handle_do_get_sql_info(
         &self,
         query: CommandGetSqlInfo,
+        context: AuditContext,
+        started: Instant,
     ) -> Result<Response<<Self as FlightService>::DoGetStream>, Status> {
         let requested: Vec<String> = Self::query_to_string(&query);
         info!("do_get_sql_info: {:?}", requested);
@@ -205,9 +234,13 @@ impl DataIngestionService {
                 Status::internal("failed to encode sql_info response")
             });
 
-        Ok(Response::new(
-            Box::pin(TracedStream::new(OPERATION_SQL_INFO, flight_stream)) as <Self as FlightService>::DoGetStream,
-        ))
+        Ok(Response::new(Box::pin(TracedStream::new_audited(
+            OPERATION_SQL_INFO,
+            flight_stream,
+            self.audit,
+            context,
+            started,
+        )) as <Self as FlightService>::DoGetStream))
     }
 
     #[tracing::instrument(skip_all)]
@@ -241,6 +274,8 @@ impl DataIngestionService {
         &self,
         query: CommandGetTables,
         request: Request<Ticket>,
+        context: AuditContext,
+        started: Instant,
     ) -> Result<Response<<Self as FlightService>::DoGetStream>, Status> {
         debug!("do_get_tables: include_schema={}", query.include_schema);
 
@@ -294,9 +329,13 @@ impl DataIngestionService {
                 Status::internal("failed to encode tables response")
             });
 
-        Ok(Response::new(
-            Box::pin(TracedStream::new(OPERATION_TABLES, flight_stream)) as <Self as FlightService>::DoGetStream,
-        ))
+        Ok(Response::new(Box::pin(TracedStream::new_audited(
+            OPERATION_TABLES,
+            flight_stream,
+            self.audit,
+            context,
+            started,
+        )) as <Self as FlightService>::DoGetStream))
     }
 
     #[tracing::instrument(skip_all)]
@@ -321,6 +360,10 @@ impl DataIngestionService {
 
         let schema = pg_state.schema.clone();
 
+        // Echo the request descriptor, as the other GetFlightInfo handlers do.
+        // Arrow C++ clients (pyarrow.flight) reject a FlightInfo without one.
+        let flight_descriptor = request.into_inner();
+
         let ticket_stmt = TicketStatementQuery {
             statement_handle: Bytes::from(query.query),
         };
@@ -334,6 +377,7 @@ impl DataIngestionService {
                 tracing::error!(error = %e, "failed to encode statement schema");
                 Status::internal("failed to encode statement schema")
             })?
+            .with_descriptor(flight_descriptor)
             .with_endpoint(endpoint)
             .with_total_records(-1)
             .with_total_bytes(-1);
@@ -346,6 +390,8 @@ impl DataIngestionService {
         &self,
         ticket: TicketStatementQuery,
         request: Request<Ticket>,
+        context: AuditContext,
+        started: Instant,
     ) -> Result<Response<<Self as FlightService>::DoGetStream>, Status> {
         let query = String::from_utf8(ticket.statement_handle.to_vec())
             .map_err(|_| Status::invalid_argument("Invalid statement handle"))?;
@@ -371,25 +417,11 @@ impl DataIngestionService {
             .await
             .map_err(map_connector_error)?;
 
-        let flight_stream = FlightDataEncoderBuilder::new()
-            .with_schema(schema)
-            .build(stream.map_err(|e| FlightError::ExternalError(Box::new(e))))
-            .map_err(|e| match e {
-                FlightError::ExternalError(inner) => match inner.downcast::<ConnectorError>() {
-                    Ok(ce) => map_connector_error(*ce),
-                    Err(other) => {
-                        tracing::error!(error = %other, "unexpected error during streaming");
-                        Status::internal("data source read failed")
-                    },
-                },
-                other => {
-                    tracing::error!(error = %other, "failed to encode flight data");
-                    Status::internal("failed to encode statement response")
-                },
-            });
-
-        Ok(Response::new(
-            Box::pin(TracedStream::new(OPERATION_STATEMENT, flight_stream)) as <Self as FlightService>::DoGetStream,
+        Ok(self.connector_response(
+            ConnectorOutput::Statement(schema, stream),
+            self.connectors_registry.read_timeout(&connector.provider()),
+            context,
+            started,
         ))
     }
 
@@ -431,10 +463,8 @@ impl DataIngestionService {
         let ticket = Ticket::new(any.encode_to_vec());
         let endpoint = FlightEndpoint::new().with_ticket(ticket);
 
-        let schema = Arc::new(Schema::new(vec![Field::new("data", DataType::Binary, false)]));
-
         let flight_info = FlightInfo::new()
-            .try_with_schema(&schema)
+            .try_with_schema(&binary_schema())
             .map_err(|e| {
                 tracing::error!(error = %e, "failed to encode schema");
                 Status::internal("failed to encode schema")
@@ -452,8 +482,17 @@ impl DataIngestionService {
         &self,
         request: Request<Ticket>,
         message: arrow_flight::sql::Any,
+        context: AuditContext,
+        started: Instant,
     ) -> Result<Response<<Self as FlightService>::DoGetStream>, Status> {
         info!("do_get_fallback: {:?}", message);
+
+        if message.type_url != DOWNLOAD_TYPE_URL {
+            return Err(Status::unimplemented(format!(
+                "unknown command type: {}",
+                message.type_url
+            )));
+        }
 
         let metadata = request.metadata();
 
@@ -475,8 +514,25 @@ impl DataIngestionService {
             .await
             .map_err(map_connector_error)?;
 
-        let schema = Arc::new(Schema::new(vec![Field::new("data", DataType::Binary, false)]));
+        Ok(self.connector_response(
+            ConnectorOutput::Binary(stream),
+            self.connectors_registry.read_timeout(&connector.provider()),
+            context,
+            started,
+        ))
+    }
 
+    fn connector_response(
+        &self,
+        output: ConnectorOutput,
+        read_timeout: Duration,
+        context: AuditContext,
+        started: Instant,
+    ) -> Response<<Self as FlightService>::DoGetStream> {
+        let (operation, schema, stream) = match output {
+            ConnectorOutput::Statement(schema, stream) => (OPERATION_STATEMENT, schema, stream),
+            ConnectorOutput::Binary(stream) => (OPERATION_BINARY, binary_schema(), stream),
+        };
         let flight_stream = FlightDataEncoderBuilder::new()
             .with_schema(schema)
             .build(stream.map_err(|e| FlightError::ExternalError(Box::new(e))))
@@ -494,9 +550,11 @@ impl DataIngestionService {
                 },
             });
 
-        Ok(Response::new(
-            Box::pin(TracedStream::new(OPERATION_BINARY, flight_stream)) as <Self as FlightService>::DoGetStream,
-        ))
+        // A batch can span several Flight messages. Measure downstream
+        // progress after encoding so each message renews the idle timeout.
+        let stream = TracedStream::new_audited(operation, flight_stream, self.audit, context, started)
+            .with_idle_timeout(read_timeout);
+        Response::new(Box::pin(stream))
     }
 }
 
@@ -536,16 +594,22 @@ impl FlightSqlService for DataIngestionService {
     async fn do_get_sql_info(
         &self,
         query: CommandGetSqlInfo,
-        _request: Request<Ticket>,
+        request: Request<Ticket>,
     ) -> Result<Response<<Self as FlightService>::DoGetStream>, Status> {
         let _guard = metrics::InFlightGuard::new(METHOD_DO_GET, OPERATION_SQL_INFO);
         let started = Instant::now();
-        let result = self.handle_do_get_sql_info(query);
+        let context = AuditContext::from_request(&request);
+        let mut audit = self.pending_do_get_audit(OPERATION_SQL_INFO, context.clone(), started);
+        let result = self.handle_do_get_sql_info(query, context.clone(), started);
         let status = match &result {
             Ok(_) => STATUS_OK,
             Err(e) => grpc_status_label(e),
         };
         metrics::observe_rpc(METHOD_DO_GET, OPERATION_SQL_INFO, status, started.elapsed());
+        match &result {
+            Ok(_) => audit.transfer_to_stream(),
+            Err(status) => audit.complete(Some(status)),
+        }
         result
     }
 
@@ -572,12 +636,20 @@ impl FlightSqlService for DataIngestionService {
     ) -> Result<Response<<Self as FlightService>::DoGetStream>, Status> {
         let _guard = metrics::InFlightGuard::new(METHOD_DO_GET, OPERATION_TABLES);
         let started = Instant::now();
-        let result = self.handle_do_get_tables(query, request).await;
+        let context = AuditContext::from_request(&request);
+        let mut audit = self.pending_do_get_audit(OPERATION_TABLES, context.clone(), started);
+        let result = self
+            .handle_do_get_tables(query, request, context.clone(), started)
+            .await;
         let status = match &result {
             Ok(_) => STATUS_OK,
             Err(e) => grpc_status_label(e),
         };
         metrics::observe_rpc(METHOD_DO_GET, OPERATION_TABLES, status, started.elapsed());
+        match &result {
+            Ok(_) => audit.transfer_to_stream(),
+            Err(status) => audit.complete(Some(status)),
+        }
         result
     }
 
@@ -604,13 +676,24 @@ impl FlightSqlService for DataIngestionService {
     ) -> Result<Response<<Self as FlightService>::DoGetStream>, Status> {
         let _guard = metrics::InFlightGuard::new(METHOD_DO_GET, OPERATION_STATEMENT);
         let started = Instant::now();
-        let result = self.handle_do_get_statement(ticket, request).await;
+        let mut context = AuditContext::from_request(&request);
+        context.query = String::from_utf8(ticket.statement_handle.to_vec())
+            .ok()
+            .map(bounded_query);
+        let mut audit = self.pending_do_get_audit(OPERATION_STATEMENT, context.clone(), started);
+        let result = self
+            .handle_do_get_statement(ticket, request, context.clone(), started)
+            .await;
         let status = match &result {
             Ok(_) => STATUS_OK,
             Err(e) => grpc_status_label(e),
         };
 
         metrics::observe_rpc(METHOD_DO_GET, OPERATION_STATEMENT, status, started.elapsed());
+        match &result {
+            Ok(_) => audit.transfer_to_stream(),
+            Err(status) => audit.complete(Some(status)),
+        }
         result
     }
 
@@ -638,13 +721,26 @@ impl FlightSqlService for DataIngestionService {
     ) -> Result<Response<<Self as FlightService>::DoGetStream>, Status> {
         let _guard = metrics::InFlightGuard::new(METHOD_DO_GET, OPERATION_BINARY);
         let started = Instant::now();
-        let result = self.handle_do_get_fallback(request, message).await;
+        let is_download = message.type_url == DOWNLOAD_TYPE_URL;
+        let mut context = AuditContext::from_request(&request);
+        if is_download {
+            context.query = String::from_utf8(message.value.to_vec()).ok().map(bounded_query);
+        }
+        let audit_operation = if is_download { OPERATION_BINARY } else { "unknown" };
+        let mut audit = self.pending_do_get_audit(audit_operation, context.clone(), started);
+        let result = self
+            .handle_do_get_fallback(request, message, context.clone(), started)
+            .await;
         let status = match &result {
             Ok(_) => STATUS_OK,
             Err(e) => grpc_status_label(e),
         };
 
         metrics::observe_rpc(METHOD_DO_GET, OPERATION_BINARY, status, started.elapsed());
+        match &result {
+            Ok(_) => audit.transfer_to_stream(),
+            Err(status) => audit.complete(Some(status)),
+        }
         result
     }
 }

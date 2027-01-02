@@ -36,7 +36,7 @@ var _ = Describe("dc-controller", Ordered, func() {
 
 	BeforeAll(func() {
 		fixture = support.NewE2EFixture()
-		fixture.Setup(managerImage)
+		fixture.Setup(managerImage, restImage, flightImage)
 	})
 
 	AfterAll(func() {
@@ -55,11 +55,19 @@ var _ = Describe("dc-controller", Ordered, func() {
 		It("starts the controller manager", func() {
 			fixture.AssertControllerReady()
 		})
+
+		It("uses JSON logging with the required fields", func() {
+			fixture.AssertControllerJSONLogging()
+		})
 	})
 
 	Context("DataConnectService reconciliation", func() {
 		It("creates a DataConnectService and waits for Ready", func() {
 			fixture.CreateDataConnectService()
+		})
+
+		It("uses JSON logging for REST and Flight", func() {
+			fixture.AssertServiceJSONLogging()
 		})
 
 		It("reconciles REST replica changes", func() {
@@ -77,6 +85,47 @@ var _ = Describe("dc-controller", Ordered, func() {
 
 			It("overrides connector defaults", func() {
 				fixture.OverrideFlightConnectorDefaults("postgres")
+			})
+
+			It("disables the statement timeout cap", func() {
+				fixture.DisableFlightConnectorRequestTimeout("sqlite")
+			})
+
+			It("renders the URI exact-origin allowlist", func() {
+				fixture.ConfigureURIOriginPolicy(
+					[]string{"https://data.example.com:443", "http://10.20.30.40:8080"},
+					false,
+				)
+			})
+
+			It("renders the URI allow-all escape hatch", func() {
+				fixture.ConfigureURIOriginPolicy(nil, true)
+			})
+		})
+
+		Context("audit logging", func() {
+			BeforeAll(func() {
+				DeferCleanup(fixture.ResetAudit)
+			})
+
+			It("is enabled by default when the CR has no audit section", func() {
+				fixture.AssertAuditEnabled()
+			})
+
+			It("keeps query logging off when envFrom supplies AUDIT_LOG_QUERIES=true", func() {
+				fixture.AssertEnvFromCannotEnableQueryLogging()
+			})
+
+			It("sets the audit env vars to false when explicitly disabled", func() {
+				fixture.DisableAudit()
+			})
+
+			It("sets AUDIT_ENABLED=true on both services when re-enabled", func() {
+				fixture.EnableAudit()
+			})
+
+			It("sets AUDIT_LOG_QUERIES=true on both services when query logging is enabled", func() {
+				fixture.EnableAuditQueryLogging()
 			})
 		})
 	})

@@ -33,11 +33,13 @@ curl http://127.0.0.1:19091/metrics
 curl http://127.0.0.1:19090/metrics
 ```
 
-The endpoints use plain HTTP and are not protected by the REST service's kube-rbac-proxy. Limit network access to the metrics ports according to the cluster's monitoring and network policy requirements.
+The endpoints use plain HTTP and are not protected by the REST service's kube-rbac-proxy. The supplied NetworkPolicies allow port `9090` only from the platform monitoring namespaces: `openshift-monitoring`, `openshift-user-workload-monitoring`, `redhat-ods-monitoring`, and `opendatahub-monitoring`. Other in-cluster pods cannot access the endpoints.
 
 ## OpenShift Monitoring
 
-When the OpenShift monitoring APIs are available, the controller deploys the `config/overlays/openshift` overlay. Its `ServiceMonitor` selects DCH-managed Services and scrapes their named `metrics` ports at `/metrics` every 30 seconds. No additional ServiceMonitor is required for the REST or Flight service.
+When the OpenShift monitoring APIs are available, the controller deploys the `config/overlays/openshift` overlay. Its `ServiceMonitor` selects DCH-managed Services and scrapes their named `metrics` ports at `/metrics` every 30 seconds. The metrics NetworkPolicies allow the platform monitoring namespaces listed above.
+
+No additional ServiceMonitor is required for the REST or Flight service.
 
 For clusters that do not provide the Prometheus Operator APIs, create an equivalent scrape configuration or ServiceMonitor in the platform's monitoring stack. The target service must use the named `metrics` port and the `/metrics` path.
 
@@ -76,6 +78,10 @@ The Flight service records metrics for supported Flight SQL request paths.
 **Type:** Gauge. **Labels:** `method`, `operation`. **Description:** Flight requests currently executing.
 
 `method` is `arrow.flight.protocol.FlightService/GetFlightInfo` or `arrow.flight.protocol.FlightService/DoGet`. `operation` is one of `sql_info`, `tables`, `statement`, or `binary`. `status` is `OK` for successful requests or the corresponding gRPC status code.
+
+### `dch_flight_stream_idle_timeouts_total`
+
+This counter tracks streams closed after the transport stopped requesting messages for the connector's `readTimeout`. The `operation` label is `statement` or `binary`. A stream can time out after the request handler has already reported `OK`.
 
 ## Example Queries
 

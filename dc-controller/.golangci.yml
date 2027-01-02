@@ -11,6 +11,7 @@ linters:
     - ginkgolinter
     - goconst
     - gocyclo
+    - gosec
     - govet
     - ineffassign
     - lll
@@ -43,6 +44,7 @@ linters:
       disable:
         - omitzero
         - newexpr
+        - embedlit
   exclusions:
     generated: lax
     rules:
@@ -53,6 +55,9 @@ linters:
           - dupl
           - lll
         path: internal/*
+      - linters:
+          - gosec
+        path: (_test\.go|test/utils|hack/)
     paths:
       - third_party$
       - builtin$
